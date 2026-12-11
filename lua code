@@ -1,5 +1,5 @@
 --------------------------------------------------------------------
--- Quans Headsit v20.0
+-- Best Headsit
 --------------------------------------------------------------------
 local Players          = game:GetService("Players")
 local RunService       = game:GetService("RunService")
@@ -13,7 +13,7 @@ local plr = Players.LocalPlayer
 -- Clean up any existing GUI if re-executing
 pcall(function()
     for _, parent in ipairs({CoreGui, plr:FindFirstChild("PlayerGui")}) do
-        if parent and parent:FindFirstChild("QuansHeadsit") then parent.QuansHeadsit:Destroy() end
+        if parent and parent:FindFirstChild("BestHeadsit") then parent.BestHeadsit:Destroy() end
     end
 end)
 
@@ -98,7 +98,7 @@ local function fmt(n) return (string.format("%.2f", n):gsub("%.?0+$", "")) end
 -- ScreenGui
 --------------------------------------------------------------------
 local ScreenGui = new("ScreenGui", {
-    Name = "QuansHeadsit", ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 999999,
+    Name = "BestHeadsit", ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 999999,
 })
 pcall(function() ScreenGui.Parent = CoreGui end)
 if not ScreenGui.Parent then ScreenGui.Parent = plr:WaitForChild("PlayerGui") end
@@ -153,16 +153,11 @@ new("TextLabel", {
     Text = "🧢", TextSize = 20, Font = Enum.Font.GothamBold, Parent = TitleBar,
 })
 local TitleText = new("TextLabel", {
-    Size = UDim2.new(1,-120,0,20), Position = UDim2.new(0,44,0,7), BackgroundTransparency = 1,
-    Text = "QUANS HEADSIT", TextColor3 = Color3.new(1,1,1), TextSize = 16, Font = Enum.Font.GothamBlack,
+    Size = UDim2.new(1,-120,1,0), Position = UDim2.new(0,44,0,0), BackgroundTransparency = 1,
+    Text = "BEST HEADSIT", TextColor3 = Color3.new(1,1,1), TextSize = 17, Font = Enum.Font.GothamBlack,
     TextXAlignment = Enum.TextXAlignment.Left, Parent = TitleBar,
 })
 new("UIGradient", { Color = ColorSequence.new(T.Accent, T.Accent2), Parent = TitleText })
-new("TextLabel", {
-    Size = UDim2.new(1,-120,0,14), Position = UDim2.new(0,44,0,27), BackgroundTransparency = 1,
-    Text = "v20  •  sit method", TextColor3 = T.SubText, TextSize = 11, Font = Enum.Font.Gotham,
-    TextXAlignment = Enum.TextXAlignment.Left, Parent = TitleBar,
-})
 
 local function titleButton(text, xOff, color)
     local b = new("TextButton", {
@@ -560,7 +555,7 @@ local function stopGhost(silent)
     end
     setActiveButton(nil)
     setStatus("Stopped", T.Red)
-    if wasRunning and not silent then notify("Quans Headsit", "Stopped") end
+    if wasRunning and not silent then notify("Best Headsit", "Stopped") end
     updatePlayerList()
 end
 
@@ -578,7 +573,7 @@ local function startGhost(insideMode)
 
     setActiveButton(State.Mode)
     setStatus((insideMode and "Teleporting: " or "Headsitting: ")..target.DisplayName, T.Accent)
-    notify("Quans Headsit", (insideMode and "Teleporting to " or "Headsitting on ")..target.DisplayName)
+    notify("Best Headsit", (insideMode and "Teleporting to " or "Headsitting on ")..target.DisplayName)
     updatePlayerList()
 
     State.Connection = RunService.Heartbeat:Connect(function()
@@ -642,5 +637,5 @@ end)
 
 updatePlayerList()
 setStatus("Ready", T.SubText)
-notify("Quans Headsit", "Loaded! Press RightShift or tap 🧢")
-print("✅ Quans Headsit v20.0 - Ready")
+notify("Best Headsit", "Loaded! Press RightShift or tap 🧢")
+print("✅ Best Headsit - Ready")
