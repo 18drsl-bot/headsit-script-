@@ -1,180 +1,372 @@
 --------------------------------------------------------------------
--- Quans awesomesauce headsit v15.0 - Velocity Prediction
+-- Quans Headsit v20.0
 --------------------------------------------------------------------
-local Players = game:GetService("Players")
-local RunService = game:GetService("RunService")
+local Players          = game:GetService("Players")
+local RunService       = game:GetService("RunService")
 local UserInputService = game:GetService("UserInputService")
-local CoreGui = game:GetService("CoreGui")
+local TweenService     = game:GetService("TweenService")
+local StarterGui       = game:GetService("StarterGui")
+local CoreGui          = game:GetService("CoreGui")
 
 local plr = Players.LocalPlayer
 
 -- Clean up any existing GUI if re-executing
 pcall(function()
-    if CoreGui:FindFirstChild("QuansAwesomesauceHeadsit") then
-        CoreGui.QuansAwesomesauceHeadsit:Destroy()
-    end
-    if plr.PlayerGui:FindFirstChild("QuansAwesomesauceHeadsit") then
-        plr.PlayerGui.QuansAwesomesauceHeadsit:Destroy()
+    for _, parent in ipairs({CoreGui, plr:FindFirstChild("PlayerGui")}) do
+        if parent and parent:FindFirstChild("QuansHeadsit") then parent.QuansHeadsit:Destroy() end
     end
 end)
 
+--------------------------------------------------------------------
+-- Config / State
+--------------------------------------------------------------------
 local CONFIG = {
-    HeadOffset    = CFrame.new(0, 3.5, 0),
-    InsideOffset  = CFrame.new(0, 0, 0),
-    PredictFactor = 2.5,
+    HeadOffset   = CFrame.new(0, 0, 0.5), -- relative to target's Head
+    InsideOffset = CFrame.new(0, 0, 0),   -- relative to target's HumanoidRootPart
+    Step         = 0.5,                    -- how far each +/- click moves you
 }
+local DEFAULT_Y = 1.5
+local Adjust = { X = 0, Y = DEFAULT_Y, Z = 0 }
 
-local State = {
-    Running     = false,
-    Target      = nil,
-    Mode        = "head",
-    Connection  = nil,
-    LastPos     = nil,
-    LastTime    = nil,
-    Velocity    = Vector3.zero,
+local State = { Running = false, Target = nil, Mode = "head", Connection = nil }
+local selectedPlayer = nil
+
+--------------------------------------------------------------------
+-- Theme
+--------------------------------------------------------------------
+local T = {
+    Bg       = Color3.fromRGB(14, 14, 18),
+    Panel    = Color3.fromRGB(22, 22, 28),
+    Item     = Color3.fromRGB(30, 30, 38),
+    ItemHov  = Color3.fromRGB(40, 40, 52),
+    Accent   = Color3.fromRGB(0, 255, 136),
+    Accent2  = Color3.fromRGB(0, 190, 255),
+    Text     = Color3.fromRGB(235, 235, 240),
+    SubText  = Color3.fromRGB(140, 140, 155),
+    Red      = Color3.fromRGB(255, 75, 85),
+    Orange   = Color3.fromRGB(255, 170, 40),
+    Blue     = Color3.fromRGB(110, 120, 255),
 }
+local AxisColors = { X = Color3.fromRGB(255,95,95), Y = Color3.fromRGB(95,255,130), Z = Color3.fromRGB(95,165,255) }
 
-local ScreenGui = Instance.new("ScreenGui")
-ScreenGui.Name = "QuansAwesomesauceHeadsit"
-ScreenGui.ResetOnSpawn = false
-ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-ScreenGui.DisplayOrder = 999999
+--------------------------------------------------------------------
+-- Helpers
+--------------------------------------------------------------------
+local function tween(obj, props, t, style)
+    local tw = TweenService:Create(obj, TweenInfo.new(t or 0.15, style or Enum.EasingStyle.Quad, Enum.EasingDirection.Out), props)
+    tw:Play(); return tw
+end
+
+local function new(class, props, children)
+    local o = Instance.new(class)
+    for k, v in pairs(props or {}) do if k ~= "Parent" then o[k] = v end end
+    for _, c in ipairs(children or {}) do c.Parent = o end
+    if props and props.Parent then o.Parent = props.Parent end
+    return o
+end
+
+local function corner(r) return new("UICorner", { CornerRadius = UDim.new(0, r) }) end
+local function stroke(c, th, tr) return new("UIStroke", { Color = c, Thickness = th or 1, Transparency = tr or 0, ApplyStrokeMode = Enum.ApplyStrokeMode.Border }) end
+local function pad(n) return new("UIPadding", { PaddingLeft = UDim.new(0,n), PaddingRight = UDim.new(0,n), PaddingTop = UDim.new(0,n), PaddingBottom = UDim.new(0,n) }) end
+
+local function hoverable(btn, normal, hover)
+    btn.AutoButtonColor = false
+    btn.MouseEnter:Connect(function() tween(btn, { BackgroundColor3 = hover }) end)
+    btn.MouseLeave:Connect(function() tween(btn, { BackgroundColor3 = btn:GetAttribute("Base") or normal }) end)
+    btn:SetAttribute("Base", normal)
+    btn.MouseButton1Down:Connect(function()
+        local s = btn:FindFirstChildOfClass("UIScale") or new("UIScale", { Parent = btn })
+        tween(s, { Scale = 0.95 }, 0.08)
+    end)
+    btn.MouseButton1Up:Connect(function()
+        local s = btn:FindFirstChildOfClass("UIScale"); if s then tween(s, { Scale = 1 }, 0.12) end
+    end)
+    btn.MouseLeave:Connect(function()
+        local s = btn:FindFirstChildOfClass("UIScale"); if s then tween(s, { Scale = 1 }, 0.12) end
+    end)
+end
+
+local function notify(title, text)
+    pcall(function()
+        StarterGui:SetCore("SendNotification", { Title = title, Text = text, Duration = 2.5 })
+    end)
+end
+
+local function fmt(n) return (string.format("%.2f", n):gsub("%.?0+$", "")) end
+
+--------------------------------------------------------------------
+-- ScreenGui
+--------------------------------------------------------------------
+local ScreenGui = new("ScreenGui", {
+    Name = "QuansHeadsit", ResetOnSpawn = false, ZIndexBehavior = Enum.ZIndexBehavior.Sibling, DisplayOrder = 999999,
+})
 pcall(function() ScreenGui.Parent = CoreGui end)
 if not ScreenGui.Parent then ScreenGui.Parent = plr:WaitForChild("PlayerGui") end
 
-local ToggleBtn = Instance.new("TextButton")
-ToggleBtn.Size = UDim2.new(0,55,0,55)
-ToggleBtn.Position = UDim2.new(0,15,0.5,-27)
-ToggleBtn.BackgroundColor3 = Color3.fromRGB(15,15,15)
-ToggleBtn.Text = "🧢"
-ToggleBtn.TextSize = 26
-ToggleBtn.Font = Enum.Font.GothamBold
-ToggleBtn.TextColor3 = Color3.fromRGB(0,255,136)
-ToggleBtn.BorderSizePixel = 0
-ToggleBtn.Parent = ScreenGui
-Instance.new("UICorner",ToggleBtn).CornerRadius = UDim.new(1,0)
-local ts = Instance.new("UIStroke",ToggleBtn)
-ts.Color = Color3.fromRGB(0,255,136); ts.Thickness = 2.5
+--------------------------------------------------------------------
+-- Toggle (floating) button
+--------------------------------------------------------------------
+local ToggleBtn = new("TextButton", {
+    Size = UDim2.new(0,54,0,54), Position = UDim2.new(0,15,0.5,-27),
+    BackgroundColor3 = T.Bg, Text = "🧢", TextSize = 26, Font = Enum.Font.GothamBold,
+    TextColor3 = T.Accent, BorderSizePixel = 0, Parent = ScreenGui,
+}, { new("UICorner", { CornerRadius = UDim.new(1,0) }) })
+local toggleStroke = stroke(T.Accent, 2.5); toggleStroke.Parent = ToggleBtn
+new("UIGradient", { Color = ColorSequence.new(T.Accent, T.Accent2), Rotation = 45, Parent = toggleStroke })
+hoverable(ToggleBtn, T.Bg, T.Panel)
 
-local MainFrame = Instance.new("Frame")
-MainFrame.Size = UDim2.new(0,260,0,300)
-MainFrame.Position = UDim2.new(0,80,0.5,-150)
-MainFrame.BackgroundColor3 = Color3.fromRGB(15,15,15)
-MainFrame.BorderSizePixel = 0
-MainFrame.Visible = false
-MainFrame.ClipsDescendants = true
-MainFrame.Parent = ScreenGui
-Instance.new("UICorner",MainFrame).CornerRadius = UDim.new(0,12)
-local fs = Instance.new("UIStroke",MainFrame)
-fs.Color = Color3.fromRGB(0,255,136); fs.Thickness = 1.5; fs.Transparency = 0.3
+-- Status dot on the toggle button (green when attached)
+local ToggleDot = new("Frame", {
+    Size = UDim2.new(0,12,0,12), Position = UDim2.new(1,-12,0,0),
+    BackgroundColor3 = T.SubText, BorderSizePixel = 0, Parent = ToggleBtn,
+}, { new("UICorner", { CornerRadius = UDim.new(1,0) }), stroke(T.Bg, 2) })
 
-local TitleBar = Instance.new("Frame")
-TitleBar.Size = UDim2.new(1,0,0,40)
-TitleBar.BackgroundColor3 = Color3.fromRGB(20,20,20)
-TitleBar.BorderSizePixel = 0
-TitleBar.Parent = MainFrame
+--------------------------------------------------------------------
+-- Main window
+--------------------------------------------------------------------
+local FULL_SIZE = UDim2.new(0,280,0,480)
 
-local TitleText = Instance.new("TextLabel")
-TitleText.Size = UDim2.new(1,-70,1,0)
-TitleText.Position = UDim2.new(0,12,0,0)
-TitleText.BackgroundTransparency = 1
-TitleText.Text = "QUANS AWESOMESAUCE"
-TitleText.TextColor3 = Color3.fromRGB(0,255,136)
-TitleText.TextSize = 15
-TitleText.Font = Enum.Font.GothamBold
-TitleText.TextXAlignment = Enum.TextXAlignment.Left
-TitleText.Parent = TitleBar
+local MainFrame = new("Frame", {
+    Size = FULL_SIZE, Position = UDim2.new(0,80,0.5,-240),
+    BackgroundColor3 = T.Bg, BorderSizePixel = 0, Visible = false,
+    ClipsDescendants = true, Active = true, Parent = ScreenGui,
+}, { corner(14) })
+local mainStroke = stroke(T.Accent, 1.5, 0.2); mainStroke.Parent = MainFrame
+new("UIGradient", { Color = ColorSequence.new(T.Accent, T.Accent2), Rotation = 45, Parent = mainStroke })
+local MainScale = new("UIScale", { Scale = 1, Parent = MainFrame })
 
-local CloseBtn = Instance.new("TextButton")
-CloseBtn.Size = UDim2.new(0,30,0,30)
-CloseBtn.Position = UDim2.new(1,-35,0,5)
-CloseBtn.BackgroundColor3 = Color3.fromRGB(255,60,60)
-CloseBtn.Text = "×"
-CloseBtn.TextColor3 = Color3.new(1,1,1)
-CloseBtn.TextSize = 18
-CloseBtn.Font = Enum.Font.GothamBold
-CloseBtn.Parent = TitleBar
+-- Cursor fix: Modal button frees/shows the mouse while the menu is open
+new("TextButton", { Name = "ModalFix", Size = UDim2.new(0,0,0,0), BackgroundTransparency = 1, Text = "", Modal = true, Parent = MainFrame })
 
-local Content = Instance.new("Frame")
-Content.Size = UDim2.new(1,-16,1,-48)
-Content.Position = UDim2.new(0,8,0,44)
-Content.BackgroundTransparency = 1
-Content.Parent = MainFrame
+-- Title bar
+local TitleBar = new("Frame", {
+    Size = UDim2.new(1,0,0,48), BackgroundColor3 = T.Panel, BorderSizePixel = 0, Parent = MainFrame,
+}, { corner(14) })
+-- square off the bottom corners of the title bar
+new("Frame", { Size = UDim2.new(1,0,0,14), Position = UDim2.new(0,0,1,-14), BackgroundColor3 = T.Panel, BorderSizePixel = 0, Parent = TitleBar })
+-- accent line under title
+new("Frame", { Size = UDim2.new(1,0,0,2), Position = UDim2.new(0,0,1,0), BackgroundColor3 = Color3.new(1,1,1), BorderSizePixel = 0, Parent = TitleBar },
+    { new("UIGradient", { Color = ColorSequence.new(T.Accent, T.Accent2) }) })
 
-local SearchBox = Instance.new("TextBox")
-SearchBox.Size = UDim2.new(1,0,0,34)
-SearchBox.BackgroundColor3 = Color3.fromRGB(25,25,25)
-SearchBox.BorderSizePixel = 0
-SearchBox.PlaceholderText = "🔍 Spectate"
-SearchBox.Text = ""
-SearchBox.TextColor3 = Color3.new(1,1,1)
-SearchBox.PlaceholderColor3 = Color3.fromRGB(100,100,100)
-SearchBox.TextSize = 13
-SearchBox.Font = Enum.Font.Gotham
-SearchBox.ClearTextOnFocus = false
-SearchBox.Parent = Content
-Instance.new("UICorner",SearchBox).CornerRadius = UDim.new(0,8)
+new("TextLabel", {
+    Size = UDim2.new(0,30,0,30), Position = UDim2.new(0,10,0,9), BackgroundTransparency = 1,
+    Text = "🧢", TextSize = 20, Font = Enum.Font.GothamBold, Parent = TitleBar,
+})
+local TitleText = new("TextLabel", {
+    Size = UDim2.new(1,-120,0,20), Position = UDim2.new(0,44,0,7), BackgroundTransparency = 1,
+    Text = "QUANS HEADSIT", TextColor3 = Color3.new(1,1,1), TextSize = 16, Font = Enum.Font.GothamBlack,
+    TextXAlignment = Enum.TextXAlignment.Left, Parent = TitleBar,
+})
+new("UIGradient", { Color = ColorSequence.new(T.Accent, T.Accent2), Parent = TitleText })
+new("TextLabel", {
+    Size = UDim2.new(1,-120,0,14), Position = UDim2.new(0,44,0,27), BackgroundTransparency = 1,
+    Text = "v20  •  sit method", TextColor3 = T.SubText, TextSize = 11, Font = Enum.Font.Gotham,
+    TextXAlignment = Enum.TextXAlignment.Left, Parent = TitleBar,
+})
 
-local PlayerList = Instance.new("ScrollingFrame")
-PlayerList.Size = UDim2.new(1,0,0,100)
-PlayerList.Position = UDim2.new(0,0,0,40)
-PlayerList.BackgroundColor3 = Color3.fromRGB(20,20,20)
-PlayerList.BorderSizePixel = 0
-PlayerList.ScrollBarThickness = 3
-PlayerList.ScrollBarImageColor3 = Color3.fromRGB(0,255,136)
-PlayerList.CanvasSize = UDim2.new(0,0,0,0)
-PlayerList.Parent = Content
-Instance.new("UIListLayout",PlayerList).Padding = UDim.new(0,3)
+local function titleButton(text, xOff, color)
+    local b = new("TextButton", {
+        Size = UDim2.new(0,28,0,28), Position = UDim2.new(1,xOff,0,10),
+        BackgroundColor3 = T.Item, Text = text, TextColor3 = T.Text, TextSize = 16,
+        Font = Enum.Font.GothamBold, BorderSizePixel = 0, Parent = TitleBar,
+    }, { corner(8) })
+    hoverable(b, T.Item, color)
+    return b
+end
+local MinBtn   = titleButton("–", -70, T.ItemHov)
+local CloseBtn = titleButton("×", -38, T.Red)
 
-local BtnContainer = Instance.new("Frame")
-BtnContainer.Size = UDim2.new(1,0,0,95)
-BtnContainer.Position = UDim2.new(0,0,0,148)
-BtnContainer.BackgroundTransparency = 1
-BtnContainer.Parent = Content
+-- Content
+local Content = new("Frame", {
+    Size = UDim2.new(1,0,1,-50), Position = UDim2.new(0,0,0,50),
+    BackgroundTransparency = 1, Parent = MainFrame,
+}, { pad(10) })
 
-local HeadsitBtn = Instance.new("TextButton")
-HeadsitBtn.Size = UDim2.new(1,0,0,30)
-HeadsitBtn.Position = UDim2.new(0,0,0,0)
-HeadsitBtn.BackgroundColor3 = Color3.fromRGB(0,200,100)
-HeadsitBtn.Text = "Headsit"
-HeadsitBtn.TextColor3 = Color3.new(1,1,1)
-HeadsitBtn.TextSize = 13
-HeadsitBtn.Font = Enum.Font.GothamBold
-HeadsitBtn.Parent = BtnContainer
-Instance.new("UICorner",HeadsitBtn).CornerRadius = UDim.new(0,8)
+local function sectionLabel(text, y)
+    return new("TextLabel", {
+        Size = UDim2.new(1,0,0,14), Position = UDim2.new(0,0,0,y), BackgroundTransparency = 1,
+        Text = text, TextColor3 = T.SubText, TextSize = 11, Font = Enum.Font.GothamBold,
+        TextXAlignment = Enum.TextXAlignment.Left, Parent = Content,
+    })
+end
 
-local InsideBtn = Instance.new("TextButton")
-InsideBtn.Size = UDim2.new(1,0,0,30)
-InsideBtn.Position = UDim2.new(0,0,0,35)
-InsideBtn.BackgroundColor3 = Color3.fromRGB(100,100,255)
-InsideBtn.Text = "👤 Keep Teleporting"
-InsideBtn.TextColor3 = Color3.new(1,1,1)
-InsideBtn.TextSize = 13
-InsideBtn.Font = Enum.Font.GothamBold
-InsideBtn.Parent = BtnContainer
-Instance.new("UICorner",InsideBtn).CornerRadius = UDim.new(0,8)
+-- Search
+sectionLabel("PLAYERS", 0)
+local SearchHolder = new("Frame", {
+    Size = UDim2.new(1,0,0,34), Position = UDim2.new(0,0,0,18),
+    BackgroundColor3 = T.Panel, BorderSizePixel = 0, Parent = Content,
+}, { corner(9) })
+local searchStroke = stroke(T.Item, 1); searchStroke.Parent = SearchHolder
+new("TextLabel", {
+    Size = UDim2.new(0,30,1,0), BackgroundTransparency = 1, Text = "🔍", TextSize = 14,
+    Font = Enum.Font.Gotham, Parent = SearchHolder,
+})
+local SearchBox = new("TextBox", {
+    Size = UDim2.new(1,-62,1,0), Position = UDim2.new(0,30,0,0), BackgroundTransparency = 1,
+    PlaceholderText = "Search name or display name...", PlaceholderColor3 = T.SubText,
+    Text = "", TextColor3 = T.Text, TextSize = 13, Font = Enum.Font.Gotham,
+    TextXAlignment = Enum.TextXAlignment.Left, ClearTextOnFocus = false, Parent = SearchHolder,
+})
+-- Clear (X) button, only shown when there's text
+local ClearBtn = new("TextButton", {
+    Size = UDim2.new(0,22,0,22), Position = UDim2.new(1,-28,0.5,-11),
+    BackgroundColor3 = T.Item, Text = "×", TextColor3 = T.SubText, TextSize = 16,
+    Font = Enum.Font.GothamBold, BorderSizePixel = 0, Visible = false, Parent = SearchHolder,
+}, { new("UICorner", { CornerRadius = UDim.new(1,0) }) })
+hoverable(ClearBtn, T.Item, T.Red)
+ClearBtn.MouseButton1Click:Connect(function()
+    SearchBox.Text = ""
+    SearchBox:ReleaseFocus()
+end)
+SearchBox:GetPropertyChangedSignal("Text"):Connect(function()
+    ClearBtn.Visible = SearchBox.Text ~= ""
+end)
 
-local StopBtn = Instance.new("TextButton")
-StopBtn.Size = UDim2.new(1,0,0,25)
-StopBtn.Position = UDim2.new(0,0,0,70)
-StopBtn.BackgroundColor3 = Color3.fromRGB(200,60,60)
-StopBtn.Text = "⏹ Stop"
-StopBtn.TextColor3 = Color3.new(1,1,1)
-StopBtn.TextSize = 12
-StopBtn.Font = Enum.Font.GothamBold
-StopBtn.Parent = BtnContainer
-Instance.new("UICorner",StopBtn).CornerRadius = UDim.new(0,6)
+SearchBox.Focused:Connect(function() tween(searchStroke, { Color = T.Accent }) end)
+SearchBox.FocusLost:Connect(function() tween(searchStroke, { Color = T.Item }) end)
 
-local StatusLabel = Instance.new("TextLabel")
-StatusLabel.Size = UDim2.new(1,0,0,20)
-StatusLabel.Position = UDim2.new(0,0,1,-20)
-StatusLabel.BackgroundTransparency = 1
-StatusLabel.Text = "⚪ Ready"
-StatusLabel.TextColor3 = Color3.fromRGB(120,120,120)
-StatusLabel.TextSize = 11
-StatusLabel.Font = Enum.Font.Gotham
-StatusLabel.Parent = Content
+-- Player list
+local PlayerList = new("ScrollingFrame", {
+    Size = UDim2.new(1,0,0,128), Position = UDim2.new(0,0,0,58),
+    BackgroundColor3 = T.Panel, BorderSizePixel = 0, ScrollBarThickness = 3,
+    ScrollBarImageColor3 = T.Accent, CanvasSize = UDim2.new(0,0,0,0),
+    AutomaticCanvasSize = Enum.AutomaticSize.Y, Parent = Content,
+}, { corner(9), new("UIListLayout", { Padding = UDim.new(0,4), SortOrder = Enum.SortOrder.LayoutOrder }), pad(4) })
 
+-- Position adjust
+sectionLabel("POSITION ADJUST", 194)
+local ResetBtn = new("TextButton", {
+    Size = UDim2.new(0,64,0,16), Position = UDim2.new(1,-64,0,193),
+    BackgroundColor3 = T.Item, Text = "↺ Reset", TextColor3 = T.SubText, TextSize = 10,
+    Font = Enum.Font.GothamBold, BorderSizePixel = 0, Parent = Content,
+}, { corner(5) })
+hoverable(ResetBtn, T.Item, T.ItemHov)
+
+local AdjustRow = new("Frame", {
+    Size = UDim2.new(1,0,0,40), Position = UDim2.new(0,0,0,214),
+    BackgroundTransparency = 1, Parent = Content,
+})
+local AdjustBoxes = {}
+
+local function smallBtn(text, parent, x, color)
+    local b = new("TextButton", {
+        Size = UDim2.new(0,22,1,0), Position = UDim2.new(0,x,0,0),
+        BackgroundColor3 = T.Item, Text = text, TextColor3 = color, TextSize = 18,
+        Font = Enum.Font.GothamBold, BorderSizePixel = 0, Parent = parent,
+    }, { corner(7) })
+    hoverable(b, T.Item, T.ItemHov)
+    return b
+end
+
+for i, axis in ipairs({"X","Y","Z"}) do
+    local cell = new("Frame", {
+        Size = UDim2.new(0,84,1,0), Position = UDim2.new(0,(i-1)*88,0,0),
+        BackgroundTransparency = 1, Parent = AdjustRow,
+    })
+    local minus = smallBtn("–", cell, 0, AxisColors[axis])
+    local box = new("TextBox", {
+        Size = UDim2.new(0,36,1,0), Position = UDim2.new(0,24,0,0),
+        BackgroundColor3 = T.Panel, BorderSizePixel = 0, Text = axis..": "..fmt(Adjust[axis]),
+        TextColor3 = AxisColors[axis], TextScaled = true, Font = Enum.Font.GothamBold,
+        ClearTextOnFocus = true, Parent = cell,
+    }, { corner(7), new("UITextSizeConstraint", { MaxTextSize = 15 }), new("UIPadding", { PaddingLeft = UDim.new(0,2), PaddingRight = UDim.new(0,2) }) })
+    local bs = stroke(AxisColors[axis], 1, 0.6); bs.Parent = box
+    local plus = smallBtn("+", cell, 62, AxisColors[axis])
+    AdjustBoxes[axis] = box
+
+    local function refresh() box.Text = axis..": "..fmt(Adjust[axis]) end
+    minus.MouseButton1Click:Connect(function() Adjust[axis] -= CONFIG.Step; refresh() end)
+    plus.MouseButton1Click:Connect(function() Adjust[axis] += CONFIG.Step; refresh() end)
+    box.Focused:Connect(function() tween(bs, { Transparency = 0 }) end)
+    box.FocusLost:Connect(function()
+        tween(bs, { Transparency = 0.6 })
+        local n = tonumber((box.Text:gsub("^%a:%s*", "")))
+        if n then Adjust[axis] = n end
+        refresh()
+    end)
+end
+
+local function resetAdjust()
+    for _, axis in ipairs({"X","Y","Z"}) do
+        Adjust[axis] = (axis == "Y") and DEFAULT_Y or 0
+        AdjustBoxes[axis].Text = axis..": "..fmt(Adjust[axis])
+    end
+end
+ResetBtn.MouseButton1Click:Connect(resetAdjust)
+
+-- Action buttons
+local function actionBtn(text, y, h, color)
+    local b = new("TextButton", {
+        Size = UDim2.new(1,0,0,h), Position = UDim2.new(0,0,0,y),
+        BackgroundColor3 = color, Text = text, TextColor3 = Color3.new(1,1,1),
+        TextSize = 14, Font = Enum.Font.GothamBold, BorderSizePixel = 0, Parent = Content,
+    }, { corner(9) })
+    hoverable(b, color, color:Lerp(Color3.new(1,1,1), 0.15))
+    return b
+end
+local HeadsitBtn = actionBtn("🧢  Headsit", 264, 36, Color3.fromRGB(0,170,95))
+new("UIGradient", { Color = ColorSequence.new(Color3.new(1,1,1), Color3.fromRGB(190,230,255)), Rotation = 90, Parent = HeadsitBtn })
+local InsideBtn  = actionBtn("👤  Keep Teleporting", 306, 32, T.Blue)
+local StopBtn    = actionBtn("⏹  Stop", 344, 26, Color3.fromRGB(190,55,65))
+
+-- Status bar
+local StatusBar = new("Frame", {
+    Size = UDim2.new(1,0,0,24), Position = UDim2.new(0,0,1,-24),
+    BackgroundColor3 = T.Panel, BorderSizePixel = 0, Parent = Content,
+}, { corner(7) })
+local StatusDot = new("Frame", {
+    Size = UDim2.new(0,8,0,8), Position = UDim2.new(0,9,0.5,-4),
+    BackgroundColor3 = T.SubText, BorderSizePixel = 0, Parent = StatusBar,
+}, { new("UICorner", { CornerRadius = UDim.new(1,0) }) })
+local StatusLabel = new("TextLabel", {
+    Size = UDim2.new(1,-90,1,0), Position = UDim2.new(0,24,0,0), BackgroundTransparency = 1,
+    Text = "Ready", TextColor3 = T.Text, TextSize = 11, Font = Enum.Font.Gotham,
+    TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, Parent = StatusBar,
+})
+new("TextLabel", {
+    Size = UDim2.new(0,70,1,0), Position = UDim2.new(1,-76,0,0), BackgroundTransparency = 1,
+    Text = "RShift • End", TextColor3 = T.SubText, TextSize = 10, Font = Enum.Font.Gotham,
+    TextXAlignment = Enum.TextXAlignment.Right, Parent = StatusBar,
+})
+
+local lastStatus = ""
+local function setStatus(text, color)
+    if text == lastStatus then return end
+    lastStatus = text
+    StatusLabel.Text = text
+    tween(StatusDot, { BackgroundColor3 = color })
+    tween(ToggleDot, { BackgroundColor3 = color })
+end
+
+-- Pulse the status dot while attached
+task.spawn(function()
+    while ScreenGui.Parent do
+        if State.Running then
+            tween(StatusDot, { Size = UDim2.new(0,11,0,11), Position = UDim2.new(0,7.5,0.5,-5.5) }, 0.5, Enum.EasingStyle.Sine)
+            task.wait(0.5)
+            tween(StatusDot, { Size = UDim2.new(0,8,0,8), Position = UDim2.new(0,9,0.5,-4) }, 0.5, Enum.EasingStyle.Sine)
+        end
+        task.wait(0.5)
+    end
+end)
+
+--------------------------------------------------------------------
+-- Cursor visibility while the GUI is open / hovered
+--------------------------------------------------------------------
+local hoveringGui = false
+for _, obj in ipairs({MainFrame, ToggleBtn}) do
+    obj.MouseEnter:Connect(function() hoveringGui = true end)
+    obj.MouseLeave:Connect(function() hoveringGui = false end)
+end
+RunService.RenderStepped:Connect(function()
+    if (MainFrame.Visible or hoveringGui) and not UserInputService.MouseIconEnabled then
+        UserInputService.MouseIconEnabled = true
+    end
+end)
+
+--------------------------------------------------------------------
+-- Dragging
+--------------------------------------------------------------------
 local function setupDrag(frame, handle)
     local dragging, dragInput, dragStart, startPos = false
     handle.InputBegan:Connect(function(i)
@@ -196,160 +388,240 @@ end
 setupDrag(MainFrame, TitleBar)
 setupDrag(ToggleBtn, ToggleBtn)
 
+--------------------------------------------------------------------
+-- Open / close / minimize animations
+--------------------------------------------------------------------
+local minimized = false
+local animating = false
+
+local function setMenu(open)
+    if animating or MainFrame.Visible == open then return end
+    animating = true
+    if open then
+        MainFrame.Visible = true
+        MainScale.Scale = 0.85
+        tween(MainScale, { Scale = 1 }, 0.22, Enum.EasingStyle.Back)
+        ToggleBtn.Text = "✕"
+        task.wait(0.22)
+    else
+        tween(MainScale, { Scale = 0.85 }, 0.15).Completed:Wait()
+        MainFrame.Visible = false
+        MainScale.Scale = 1
+        ToggleBtn.Text = "🧢"
+    end
+    animating = false
+end
+
+MinBtn.MouseButton1Click:Connect(function()
+    minimized = not minimized
+    tween(MainFrame, { Size = minimized and UDim2.new(0,280,0,48) or FULL_SIZE }, 0.25, Enum.EasingStyle.Quart)
+    MinBtn.Text = minimized and "+" or "–"
+end)
+
+--------------------------------------------------------------------
+-- Player list
+--------------------------------------------------------------------
 local function getPlayer(name)
     if not name or name == "" then return nil end
     name = name:lower()
-    for _, p in pairs(Players:GetPlayers()) do
-        if p ~= plr then
-            if p.Name:lower():find(name,1,true) or p.DisplayName:lower():find(name,1,true) then
-                return p
-            end
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= plr and (p.Name:lower():find(name,1,true) or p.DisplayName:lower():find(name,1,true)) then
+            return p
         end
     end
 end
 
-local selectedPlayer = nil
-local function updatePlayerList()
+local updatePlayerList
+local function selectPlayer(player)
+    selectedPlayer = player
+    SearchBox.Text = player.Name
+    SearchBox:ReleaseFocus()
+    setStatus("Selected: @"..player.Name, T.Accent2)
+    updatePlayerList()
+end
+
+function updatePlayerList()
     for _, child in ipairs(PlayerList:GetChildren()) do
-        if child:IsA("TextButton") or child.Name == "NoMatches" then
-            child:Destroy()
-        end
+        if child:IsA("GuiObject") then child:Destroy() end
     end
 
     local query = SearchBox.Text:lower():match("^%s*(.-)%s*$"):gsub("^@", "")
+    if selectedPlayer and SearchBox.Text == selectedPlayer.Name then query = "" end
+
     local matches = {}
-    for _, player in ipairs(Players:GetPlayers()) do
-        if player ~= plr and (query == "" or
-            player.Name:lower():find(query, 1, true) or
-            player.DisplayName:lower():find(query, 1, true)) then
-            table.insert(matches, player)
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= plr and (query == "" or p.Name:lower():find(query,1,true) or p.DisplayName:lower():find(query,1,true)) then
+            table.insert(matches, p)
         end
     end
-    table.sort(matches, function(a, b)
-        return a.Name:lower() < b.Name:lower()
-    end)
+    table.sort(matches, function(a, b) return a.DisplayName:lower() < b.DisplayName:lower() end)
 
-    for _, player in ipairs(matches) do
-        local btn = Instance.new("TextButton")
-        btn.Size = UDim2.new(1, -6, 0, 30)
-        btn.BackgroundColor3 = Color3.fromRGB(30, 30, 30)
-        btn.Text = player.DisplayName .. " (@" .. player.Name .. ")"
-        btn.TextColor3 = Color3.fromRGB(200, 200, 200)
-        btn.TextSize = 12
-        btn.Font = Enum.Font.Gotham
-        btn.Parent = PlayerList
-        Instance.new("UICorner", btn).CornerRadius = UDim.new(0, 6)
-        btn.MouseButton1Click:Connect(function()
-            selectedPlayer = player
-            SearchBox.Text = player.Name
-            SearchBox:ReleaseFocus()
-            StatusLabel.Text = "Selected: @" .. player.Name
-            StatusLabel.TextColor3 = Color3.fromRGB(0, 255, 136)
-        end)
+    for i, p in ipairs(matches) do
+        local isSel = (p == selectedPlayer)
+        local isTarget = (p == State.Target)
+        local base = isSel and T.ItemHov or T.Item
+        local row = new("TextButton", {
+            Size = UDim2.new(1,0,0,38), BackgroundColor3 = base, Text = "",
+            BorderSizePixel = 0, LayoutOrder = i, Parent = PlayerList,
+        }, { corner(8) })
+        hoverable(row, base, T.ItemHov)
+        if isSel or isTarget then
+            local s = stroke(isTarget and T.Accent or T.Accent2, 1.5); s.Parent = row
+        end
+        new("ImageLabel", {
+            Size = UDim2.new(0,30,0,30), Position = UDim2.new(0,4,0.5,-15),
+            BackgroundColor3 = T.Panel, BorderSizePixel = 0,
+            Image = "rbxthumb://type=AvatarHeadShot&id="..p.UserId.."&w=48&h=48", Parent = row,
+        }, { new("UICorner", { CornerRadius = UDim.new(1,0) }) })
+        new("TextLabel", {
+            Size = UDim2.new(1,-70,0,16), Position = UDim2.new(0,40,0,4), BackgroundTransparency = 1,
+            Text = p.DisplayName, TextColor3 = T.Text, TextSize = 13, Font = Enum.Font.GothamBold,
+            TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, Parent = row,
+        })
+        new("TextLabel", {
+            Size = UDim2.new(1,-70,0,14), Position = UDim2.new(0,40,0,20), BackgroundTransparency = 1,
+            Text = "@"..p.Name, TextColor3 = T.SubText, TextSize = 11, Font = Enum.Font.Gotham,
+            TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd, Parent = row,
+        })
+        if isTarget then
+            new("TextLabel", {
+                Size = UDim2.new(0,24,1,0), Position = UDim2.new(1,-28,0,0), BackgroundTransparency = 1,
+                Text = "🧢", TextSize = 14, Parent = row,
+            })
+        elseif isSel then
+            new("TextLabel", {
+                Size = UDim2.new(0,24,1,0), Position = UDim2.new(1,-28,0,0), BackgroundTransparency = 1,
+                Text = "✓", TextColor3 = T.Accent2, TextSize = 16, Font = Enum.Font.GothamBold, Parent = row,
+            })
+        end
+        row.MouseButton1Click:Connect(function() selectPlayer(p) end)
     end
 
     if #matches == 0 then
-        local empty = Instance.new("TextLabel")
-        empty.Name = "NoMatches"
-        empty.Size = UDim2.new(1, -6, 0, 30)
-        empty.BackgroundTransparency = 1
-        empty.Text = "No players found in this server"
-        empty.TextColor3 = Color3.fromRGB(160, 160, 160)
-        empty.TextSize = 12
-        empty.Font = Enum.Font.Gotham
-        empty.Parent = PlayerList
+        new("TextLabel", {
+            Size = UDim2.new(1,0,0,38), BackgroundTransparency = 1,
+            Text = query == "" and "No other players in this server" or "No players match \""..query.."\"",
+            TextColor3 = T.SubText, TextSize = 12, Font = Enum.Font.Gotham, Parent = PlayerList,
+        })
     end
-    PlayerList.CanvasSize = UDim2.new(0, 0, 0, math.max(#matches, 1) * 33)
 end
 
 SearchBox:GetPropertyChangedSignal("Text"):Connect(function()
-    if selectedPlayer and SearchBox.Text ~= selectedPlayer.Name then
-        selectedPlayer = nil
-    end
+    if selectedPlayer and SearchBox.Text ~= selectedPlayer.Name then selectedPlayer = nil end
     updatePlayerList()
 end)
 
-function stopGhost()
-    State.Running = false; State.Target = nil
-    State.LastPos = nil; State.LastTime = nil; State.Velocity = Vector3.zero
-    if State.Connection then State.Connection:Disconnect(); State.Connection = nil end
-    local char = plr.Character
-    if char then
-        local hum = char:FindFirstChildOfClass("Humanoid")
-        if hum then hum.PlatformStand = false; hum.AutoRotate = true; hum.WalkSpeed = 16; hum.JumpPower = 50 end
-        local hrp = char:FindFirstChild("HumanoidRootPart")
-        if hrp then hrp.Anchored = false; hrp.AssemblyLinearVelocity = Vector3.zero; hrp.AssemblyAngularVelocity = Vector3.zero end
-        for _, p in pairs(char:GetDescendants()) do
-            if p:IsA("BasePart") then p.CanCollide = true; p.Massless = false; p.Anchored = false end
+--------------------------------------------------------------------
+-- Core: sit method + anti-fling
+--------------------------------------------------------------------
+local function setNoclip(char, on)
+    for _, p in ipairs(char:GetDescendants()) do
+        if p:IsA("BasePart") then p.CanCollide = not on end
+    end
+end
+
+local function zeroVelocity(char)
+    for _, p in ipairs(char:GetDescendants()) do
+        if p:IsA("BasePart") then
+            p.AssemblyLinearVelocity = Vector3.zero
+            p.AssemblyAngularVelocity = Vector3.zero
         end
     end
-    StatusLabel.Text = "🔴 Stopped"; StatusLabel.TextColor3 = Color3.fromRGB(255,80,80)
-    HeadsitBtn.BackgroundColor3 = Color3.fromRGB(0,200,100)
+end
+
+local function setActiveButton(mode)
+    HeadsitBtn.Text = (mode == "head") and "🧢  Headsitting..." or "🧢  Headsit"
+    InsideBtn.Text  = (mode == "inside") and "👤  Teleporting..." or "👤  Keep Teleporting"
+end
+
+local function stopGhost(silent)
+    local target = State.Target
+    local wasRunning = State.Running
+    State.Running = false; State.Target = nil
+    if State.Connection then State.Connection:Disconnect(); State.Connection = nil end
+    local char = plr.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local hrp = char and char:FindFirstChild("HumanoidRootPart")
+    if char and hrp then
+        hrp.Anchored = true
+        zeroVelocity(char)
+        local tHrp = target and target.Character and target.Character:FindFirstChild("HumanoidRootPart")
+        if tHrp then hrp.CFrame = tHrp.CFrame * CFrame.new(0, 0, 4) end
+        if hum and hum.Sit then hum.Sit = false end
+        task.delay(0.1, function()
+            if State.Running or not hrp.Parent then return end
+            zeroVelocity(char)
+            setNoclip(char, false)
+            hrp.Anchored = false
+            if hum then hum:ChangeState(Enum.HumanoidStateType.GettingUp) end
+        end)
+    elseif hum and hum.Sit then
+        hum.Sit = false
+    end
+    setActiveButton(nil)
+    setStatus("Stopped", T.Red)
+    if wasRunning and not silent then notify("Quans Headsit", "Stopped") end
+    updatePlayerList()
 end
 
 local function startGhost(insideMode)
-    if State.Running then stopGhost(); task.wait(0.1) end
-    local target = (selectedPlayer and selectedPlayer.Parent == Players and selectedPlayer) or getPlayer(SearchBox.Text:gsub("^@", ""))
-    if not target then StatusLabel.Text = "❌ Player not found"; StatusLabel.TextColor3 = Color3.fromRGB(255,80,80); return end
+    if State.Running then stopGhost(true); task.wait(0.15) end
+    local target = (selectedPlayer and selectedPlayer.Parent == Players and selectedPlayer) or getPlayer((SearchBox.Text:gsub("^@", "")))
+    if not target then setStatus("Player not found", T.Red); return end
     local myChar = plr.Character
-    if not myChar then return end
-    local myHrp = myChar:FindFirstChild("HumanoidRootPart")
-    if not myHrp then return end
+    local myHum = myChar and myChar:FindFirstChildOfClass("Humanoid")
+    if not myHum or not myChar:FindFirstChild("HumanoidRootPart") then setStatus("Your character isn't loaded", T.Red); return end
+
     State.Mode = insideMode and "inside" or "head"; State.Target = target; State.Running = true
-    State.LastPos = nil; State.LastTime = nil; State.Velocity = Vector3.zero
-    local myHum = myChar:FindFirstChildOfClass("Humanoid")
-    if myHum then myHum.PlatformStand = true; myHum.AutoRotate = false; myHum.WalkSpeed = 0; myHum.JumpPower = 0 end
-    for _, p in pairs(myChar:GetDescendants()) do
-        if p:IsA("BasePart") then p.CanCollide = false; p.Massless = true end
-    end
-    myHrp.AssemblyLinearVelocity = Vector3.zero; myHrp.AssemblyAngularVelocity = Vector3.zero
-    local offset = insideMode and CONFIG.InsideOffset or CONFIG.HeadOffset
-    local modeText = insideMode and "Inside Body" or "Above Head"
-    StatusLabel.Text = "🟢 Active: "..target.DisplayName.." ("..modeText..")"
-    StatusLabel.TextColor3 = Color3.fromRGB(0,255,136)
-    HeadsitBtn.BackgroundColor3 = Color3.fromRGB(255,160,0)
-    State.Connection = RunService.PreSimulation:Connect(function(dt)
+    if myHum.Sit then myHum.Sit = false; task.wait() end
+    myHum.Sit = true
+
+    setActiveButton(State.Mode)
+    setStatus((insideMode and "Teleporting: " or "Headsitting: ")..target.DisplayName, T.Accent)
+    notify("Quans Headsit", (insideMode and "Teleporting to " or "Headsitting on ")..target.DisplayName)
+    updatePlayerList()
+
+    State.Connection = RunService.Heartbeat:Connect(function()
         if not State.Running then return end
         local tc = State.Target and State.Target.Character
-        if not tc then StatusLabel.Text = "🟡 Waiting for respawn..."; return end
-        local tHrp = tc:FindFirstChild("HumanoidRootPart")
+        if not tc then setStatus("Waiting for respawn...", T.Orange); return end
         local mChar = plr.Character
         local mHrp = mChar and mChar:FindFirstChild("HumanoidRootPart")
-        if not tHrp or not mHrp then return end
-        local currentPos = tHrp.Position
-        local currentTime = tick()
-        if State.LastPos and State.LastTime then
-            local timeDiff = currentTime - State.LastTime
-            if timeDiff > 0 then
-                local rawVelocity = (currentPos - State.LastPos) / timeDiff
-                State.Velocity = State.Velocity:Lerp(rawVelocity, 0.6)
-            end
+        local mHum = mChar and mChar:FindFirstChildOfClass("Humanoid")
+        if not mHrp or not mHum then return end
+
+        if not mHum.Sit then stopGhost(); return end
+
+        setNoclip(mChar, true)
+        zeroVelocity(mChar)
+
+        local adj = CFrame.new(Adjust.X, Adjust.Y, Adjust.Z)
+        if State.Mode == "head" then
+            local head = tc:FindFirstChild("Head")
+            if not head then return end
+            mHrp.CFrame = head.CFrame * CONFIG.HeadOffset * adj
+        else
+            local tHrp = tc:FindFirstChild("HumanoidRootPart")
+            if not tHrp then return end
+            mHrp.CFrame = tHrp.CFrame * CONFIG.InsideOffset * adj
         end
-        State.LastPos = currentPos; State.LastTime = currentTime
-        local predictedPos = currentPos + (State.Velocity * dt * CONFIG.PredictFactor)
-        local predictedCFrame = CFrame.new(predictedPos) * (tHrp.CFrame - tHrp.CFrame.Position)
-        mHrp.AssemblyLinearVelocity = Vector3.zero; mHrp.AssemblyAngularVelocity = Vector3.zero
-        mHrp.CFrame = predictedCFrame * offset
-        local mHum = mChar:FindFirstChildOfClass("Humanoid")
-        if mHum then mHum.PlatformStand = true; mHum.WalkSpeed = 0; mHum.JumpPower = 0 end
-        StatusLabel.Text = "🟢 Attached: "..State.Target.DisplayName
-        StatusLabel.TextColor3 = Color3.fromRGB(0,255,136)
+        setStatus((State.Mode == "inside" and "Teleporting: " or "Headsitting: ")..State.Target.DisplayName, T.Accent)
     end)
 end
 
+--------------------------------------------------------------------
+-- Wiring
+--------------------------------------------------------------------
 ToggleBtn.MouseButton1Click:Connect(function()
-    MainFrame.Visible = not MainFrame.Visible
-    ToggleBtn.Text = MainFrame.Visible and "✕" or "🧢"
-    if MainFrame.Visible then updatePlayerList() end
+    if not MainFrame.Visible then updatePlayerList() end
+    setMenu(not MainFrame.Visible)
 end)
-
+CloseBtn.MouseButton1Click:Connect(function() setMenu(false) end)
 HeadsitBtn.MouseButton1Click:Connect(function() startGhost(false) end)
 InsideBtn.MouseButton1Click:Connect(function() startGhost(true) end)
-StopBtn.MouseButton1Click:Connect(stopGhost)
-CloseBtn.MouseButton1Click:Connect(function() MainFrame.Visible = false; ToggleBtn.Text = "🧢" end)
-Players.PlayerAdded:Connect(function()
-    task.defer(updatePlayerList)
-end)
+StopBtn.MouseButton1Click:Connect(function() stopGhost() end)
+
+Players.PlayerAdded:Connect(function() task.defer(updatePlayerList) end)
 Players.PlayerRemoving:Connect(function(p)
     if selectedPlayer == p then selectedPlayer = nil end
     if State.Target == p then stopGhost() end
@@ -359,15 +631,16 @@ end)
 UserInputService.InputBegan:Connect(function(input, gp)
     if gp then return end
     if input.KeyCode == Enum.KeyCode.RightShift then
-        MainFrame.Visible = not MainFrame.Visible
-        ToggleBtn.Text = MainFrame.Visible and "✕" or "🧢"
-        if MainFrame.Visible then updatePlayerList() end
+        if not MainFrame.Visible then updatePlayerList() end
+        setMenu(not MainFrame.Visible)
+    elseif input.KeyCode == Enum.KeyCode.R and MainFrame.Visible then
+        resetAdjust()
     elseif input.KeyCode == Enum.KeyCode.End then
-        stopGhost()
-    elseif input.KeyCode == Enum.KeyCode.Space and State.Running then
         stopGhost()
     end
 end)
 
 updatePlayerList()
-print("✅ Quans awesomesauce headsit v15.0 - Ready")
+setStatus("Ready", T.SubText)
+notify("Quans Headsit", "Loaded! Press RightShift or tap 🧢")
+print("✅ Quans Headsit v20.0 - Ready")
