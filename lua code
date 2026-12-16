@@ -1,14 +1,25 @@
 --[[
-    Neon HeadSit GUI  (auto-stop + reliable teleport + live picker + RESIZABLE)
-    - Works in any game, any executor
-    - Typeable target, quick buttons (nearest/random), offset, live status
-    - R6 and R15 supported
-    - Teleports to the target EVERY time you press SIT, even on re-apply
-    - Live player list: click a name to target them, refreshes automatically
-    - Drag bottom-right corner grip to resize the window
-    Usage: paste → GUI opens
-           _G.headsit("nearest") | _G.unheadsit() | _G.NeonHeadSit.open()
+    HeadSit
+    Sit on another player's head. R6 and R15.
+
+    Window
+      Sit / Stop     sit on whoever you searched (or your last target) / get off
+      Prev / Next    sit on the previous / next player in the list
+      Spectate       watch your target through the camera
+      Auto-stop      stop when you jump, move or fall
+      Offset         where you sit relative to their head (X, Y, Z)
+      Players        search box filters the list; click anyone to sit on them
+
+    Keys (change below)
+      Right Ctrl     show / hide the window
+      Z              stop sitting
+
+    Chat: ;hs name   ;uhs   ;rehs
+    Code: _G.headsit("name") / _G.unheadsit() / _G.NeonHeadSit.open()
 --]]
+
+local GUI_KEY  = Enum.KeyCode.RightControl
+local STOP_KEY = Enum.KeyCode.Z
 
 local Players          = game:GetService("Players")
 local RunService       = game:GetService("RunService")
@@ -271,7 +282,8 @@ local function watchHumanoid(hum)
             return
         end
 
-        if state.autoStop.fall
+        local targetAlive = state.target and getHead(state.target.Character)
+        if state.autoStop.fall and targetAlive
         and new == Enum.HumanoidStateType.Freefall then
             NeonHeadSit.setStatus("Auto-stop: falling.")
             NeonHeadSit.stop()
@@ -303,10 +315,11 @@ local function startHiddenPath(target)
         if not state.active or state.respawning then return end
         local mr = getRoot(LP.Character)
         local th = getHead(target.Character)
-        if not mr or not th then
+        if not mr then
             NeonHeadSit.stop()
             return
         end
+        if not th then return end   -- target respawning; we re-sit when they're back
 
         if sethiddenproperty then
             pcall(sethiddenproperty, mr, "PhysicsRepRootPart", th)
@@ -395,6 +408,19 @@ function NeonHeadSit.start(query)
 
     watchHumanoid(hum)
 
+    -- follow the target through resets
+    if state.targetConn then pcall(function() state.targetConn:Disconnect() end) end
+    state.targetConn = target.CharacterAdded:Connect(function(newChar)
+        if not state.active or state.target ~= target then return end
+        NeonHeadSit.setStatus("Target respawned, sitting again...")
+        newChar:WaitForChild("Head", 10)
+        task.wait(0.3)
+        if state.active and state.target == target and target.Parent then
+            NeonHeadSit.start(target.Name)
+        end
+    end)
+    if state.spectating then NeonHeadSit.spectate(true) end
+
     local usedHidden = false
     if sethiddenproperty then
         usedHidden = startHiddenPath(target)
@@ -418,6 +444,7 @@ function NeonHeadSit.stop()
     if state.charConn  then pcall(function() state.charConn:Disconnect()  end) state.charConn = nil  end
     if state.stateConn then pcall(function() state.stateConn:Disconnect() end) state.stateConn = nil end
     if state.moveConn  then pcall(function() state.moveConn:Disconnect()  end) state.moveConn = nil  end
+    if state.targetConn then pcall(function() state.targetConn:Disconnect() end) state.targetConn = nil end
 
     detachPhysics()
 
@@ -429,6 +456,12 @@ function NeonHeadSit.stop()
     end
 
     restoreHumanoid()
+    -- camera back on you (Spectate stays switched on for your next sit)
+    if state.spectating then
+        local cam = workspace.CurrentCamera
+        local hum = LP.Character and LP.Character:FindFirstChildOfClass("Humanoid")
+        if cam and hum then cam.CameraSubject = hum end
+    end
     NeonHeadSit.setStatus("Stopped.")
 end
 
@@ -444,6 +477,37 @@ function NeonHeadSit.reapply()
     end
 end
 
+-- Watch the target (or a given player) through the camera; false puts it back on you
+function NeonHeadSit.spectate(on, who)
+    state.spectating = on and true or false
+    local cam = workspace.CurrentCamera
+    local whom = on and (who or state.target) or LP
+    local hum = whom and whom.Character and whom.Character:FindFirstChildOfClass("Humanoid")
+    if cam and hum then cam.CameraSubject = hum end
+end
+
+-- Players other than you, alphabetical (used by Prev / Next)
+local function otherPlayers()
+    local list = {}
+    for _, p in ipairs(Players:GetPlayers()) do
+        if p ~= LP and p.Character and getHead(p.Character) then list[#list+1] = p end
+    end
+    table.sort(list, function(a, b) return a.Name:lower() < b.Name:lower() end)
+    return list
+end
+
+function NeonHeadSit.cycle(step)
+    local list = otherPlayers()
+    if #list == 0 then NeonHeadSit.setStatus("No other players.") return end
+    local idx = 0
+    for i, p in ipairs(list) do if p == state.target then idx = i break end end
+    local nextIdx = ((idx - 1 + step) % #list) + 1
+    if idx == 0 then nextIdx = step > 0 and 1 or #list end
+    NeonHeadSit.start(list[nextIdx].Name)
+end
+
+local DEFAULT_OFFSET = state.offset
+
 function NeonHeadSit.setOffset(x, y, z)
     state.offset = CFrame.new(x or 0, y or 2.5, z or 0)
 end
@@ -452,838 +516,531 @@ function NeonHeadSit.setTeleport(enabled)
     state.teleport = not not enabled
 end
 
+
 --------------------------------------------------------------------------------
--- GUI
+-- GUI (calm style)
 --------------------------------------------------------------------------------
 
-local COLORS = {
-    bg       = Color3.fromRGB(8, 6, 16),
-    panel    = Color3.fromRGB(14, 10, 26),
-    card     = Color3.fromRGB(22, 16, 40),
-    input    = Color3.fromRGB(16, 12, 30),
-    border   = Color3.fromRGB(80, 40, 200),
-    borderHi = Color3.fromRGB(190, 90, 255),
-    cyan     = Color3.fromRGB(0, 255, 240),
-    pink     = Color3.fromRGB(255, 60, 200),
-    purple   = Color3.fromRGB(160, 60, 255),
-    text     = Color3.fromRGB(240, 230, 255),
-    sub      = Color3.fromRGB(150, 130, 190),
-    on       = Color3.fromRGB(0, 255, 180),
-    off      = Color3.fromRGB(255, 60, 120),
-    rowAlt   = Color3.fromRGB(18, 13, 34),
+-- Themes: pick one in the window, or change DEFAULT_THEME
+local rgb = Color3.fromRGB
+local THEMES = {
+    { name = "Midnight",   -- deep blue-black, soft periwinkle
+      bg = rgb(16, 18, 26), card = rgb(23, 26, 37), field = rgb(31, 35, 49), hover = rgb(38, 43, 60),
+      text = rgb(220, 224, 236), sub = rgb(132, 140, 165), faint = rgb(76, 83, 104),
+      accent = rgb(146, 160, 230), accentD = rgb(18, 20, 34) },
+    { name = "Sage",       -- charcoal, soft green
+      bg = rgb(23, 25, 26), card = rgb(30, 33, 34), field = rgb(37, 40, 41), hover = rgb(44, 48, 49),
+      text = rgb(214, 218, 214), sub = rgb(128, 136, 131), faint = rgb(78, 84, 80),
+      accent = rgb(140, 172, 152), accentD = rgb(26, 34, 29) },
+    { name = "Mono",       -- black and grey, white accent
+      bg = rgb(14, 14, 14), card = rgb(22, 22, 22), field = rgb(30, 30, 30), hover = rgb(38, 38, 38),
+      text = rgb(232, 232, 232), sub = rgb(140, 140, 140), faint = rgb(80, 80, 80),
+      accent = rgb(235, 235, 235), accentD = rgb(18, 18, 18) },
+    { name = "Rose",       -- plum-dark, dusty pink
+      bg = rgb(26, 20, 24), card = rgb(35, 27, 32), field = rgb(44, 34, 40), hover = rgb(52, 41, 48),
+      text = rgb(236, 222, 228), sub = rgb(160, 136, 148), faint = rgb(98, 80, 90),
+      accent = rgb(222, 160, 184), accentD = rgb(40, 22, 30) },
+    { name = "Sand",       -- warm brown-dark, soft amber
+      bg = rgb(26, 23, 19), card = rgb(35, 31, 26), field = rgb(44, 39, 33), hover = rgb(53, 47, 40),
+      text = rgb(234, 226, 212), sub = rgb(160, 148, 128), faint = rgb(98, 89, 76),
+      accent = rgb(220, 186, 128), accentD = rgb(40, 30, 16) },
 }
+local DEFAULT_THEME = "Midnight"
 
--- Layout constants
-local WIN_MIN_W, WIN_MIN_H = 280, 560
-local HEADER_H             = 42
-local PAD                  = 14
-local GRIP                 = 16
-local LIST_H               = 150    -- default player list height
-local BOTTOM_RESERVE       = 62     -- status card + padding
+-- C holds the colours in use; swapping theme refills it and rebuilds the window
+local C = {}
+local function useTheme(name)
+    for _, t in ipairs(THEMES) do
+        if t.name == name then
+            for k, v in pairs(t) do C[k] = v end
+            _G.__HeadSitTheme = name
+            return
+        end
+    end
+    useTheme(DEFAULT_THEME)
+end
+useTheme(_G.__HeadSitTheme or DEFAULT_THEME)
+local function pickFont(name, fallback)
+    local ok, f = pcall(function() return Enum.Font[name] end)
+    return ok and f or fallback
+end
+local FONT      = pickFont("BuilderSans", Enum.Font.Gotham)
+local FONT_MED  = pickFont("BuilderSansMedium", Enum.Font.GothamMedium)
+local FONT_BOLD = pickFont("BuilderSansBold", Enum.Font.GothamBold)
 
-local function corner(parent, r)
-    local c = Instance.new("UICorner")
-    c.CornerRadius = UDim.new(0, r or 8)
-    c.Parent = parent
-    return c
+local WIN_W, WIN_H, HEAD_H = 320, 640, 46
+local EASE = TweenInfo.new(0.18, Enum.EasingStyle.Quad, Enum.EasingDirection.Out)
+
+local function new(class, parent, props)
+    local o = Instance.new(class)
+    for k, v in pairs(props or {}) do o[k] = v end
+    o.Parent = parent
+    return o
+end
+local function round(o, r) new("UICorner", o, { CornerRadius = UDim.new(0, r or 8) }) end
+local function fade(o, props) TweenService:Create(o, EASE, props):Play() end
+local function pad(o, l, t, r, b)
+    new("UIPadding", o, { PaddingLeft = UDim.new(0, l), PaddingTop = UDim.new(0, t or l),
+        PaddingRight = UDim.new(0, r or l), PaddingBottom = UDim.new(0, b or t or l) })
+end
+local function stack(o, gap, horizontal)
+    return new("UIListLayout", o, { Padding = UDim.new(0, gap or 8), SortOrder = Enum.SortOrder.LayoutOrder,
+        FillDirection = horizontal and Enum.FillDirection.Horizontal or Enum.FillDirection.Vertical })
 end
 
-local function stroke(parent, color, thickness, transparency)
-    local s = Instance.new("UIStroke")
-    s.Color = color or COLORS.border
-    s.Thickness = thickness or 1.2
-    s.ApplyStrokeMode = Enum.ApplyStrokeMode.Border
-    s.Transparency = transparency or 0
-    s.Parent = parent
-    return s
-end
-
-local function neonGradient(parent)
-    local g = Instance.new("UIGradient")
-    g.Color = ColorSequence.new({
-        ColorSequenceKeypoint.new(0.00, COLORS.cyan),
-        ColorSequenceKeypoint.new(0.33, COLORS.purple),
-        ColorSequenceKeypoint.new(0.66, COLORS.pink),
-        ColorSequenceKeypoint.new(1.00, COLORS.cyan),
-    })
-    g.Parent = parent
-    return g
-end
-
-local function makeDraggable(frame, handle)
-    handle = handle or frame
-    local dragging, dragStart, startPos
-    handle.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1
-        or input.UserInputType == Enum.UserInputType.Touch then
-            dragging = true
-            dragStart = input.Position
-            startPos = frame.Position
+local function draggable(frame, handle)
+    local dragging, start, startPos
+    handle.InputBegan:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
+            dragging, start, startPos = true, i.Position, frame.Position
         end
     end)
-    UserInputService.InputChanged:Connect(function(input)
-        if dragging and (input.UserInputType == Enum.UserInputType.MouseMovement
-        or input.UserInputType == Enum.UserInputType.Touch) then
-            local delta = input.Position - dragStart
-            frame.Position = UDim2.new(
-                startPos.X.Scale, startPos.X.Offset + delta.X,
-                startPos.Y.Scale, startPos.Y.Offset + delta.Y
-            )
+    UserInputService.InputChanged:Connect(function(i)
+        if dragging and (i.UserInputType == Enum.UserInputType.MouseMovement or i.UserInputType == Enum.UserInputType.Touch) then
+            local d = i.Position - start
+            frame.Position = UDim2.new(startPos.X.Scale, startPos.X.Offset + d.X, startPos.Y.Scale, startPos.Y.Offset + d.Y)
         end
     end)
-    UserInputService.InputEnded:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1
-        or input.UserInputType == Enum.UserInputType.Touch then
+    UserInputService.InputEnded:Connect(function(i)
+        if i.UserInputType == Enum.UserInputType.MouseButton1 or i.UserInputType == Enum.UserInputType.Touch then
             dragging = false
         end
     end)
 end
 
-local function makeResizable(frame, grip)
-    local resizing, startPos, startSize
-    grip.InputBegan:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1
-        or input.UserInputType == Enum.UserInputType.Touch then
-            resizing = true
-            startPos  = input.Position
-            startSize = frame.AbsoluteSize
-        end
-    end)
-    UserInputService.InputChanged:Connect(function(input)
-        if not resizing then return end
-        if input.UserInputType ~= Enum.UserInputType.MouseMovement
-        and input.UserInputType ~= Enum.UserInputType.Touch then return end
-        local delta = input.Position - startPos
-        local w = math.max(WIN_MIN_W, math.floor(startSize.X + delta.X))
-        local h = math.max(WIN_MIN_H, math.floor(startSize.Y + delta.Y))
-        frame.Size = UDim2.new(0, w, 0, h)
-    end)
-    UserInputService.InputEnded:Connect(function(input)
-        if input.UserInputType == Enum.UserInputType.MouseButton1
-        or input.UserInputType == Enum.UserInputType.Touch then
-            resizing = false
-        end
-    end)
-end
-
-local function destroyOld()
-    for _, parent in ipairs({ hui, CoreGui, LP:FindFirstChildOfClass("PlayerGui") }) do
-        if parent then
-            for _, child in ipairs(parent:GetChildren()) do
-                if child.Name == "NeonHeadSit" then
-                    pcall(function() child:Destroy() end)
-                end
-            end
-        end
-    end
-end
-
 function NeonHeadSit.open()
-    destroyOld()
-
-    local screen = Instance.new("ScreenGui")
-    screen.Name = "NeonHeadSit"
-    screen.ResetOnSpawn = false
-    screen.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
-    screen.IgnoreGuiInset = true
-    screen.Parent = hui
-
-    local win = Instance.new("Frame")
-    win.Name = "Window"
-    win.Size = UDim2.new(0, 340, 0, 720)
-    win.Position = UDim2.new(0.5, -170, 0.5, -360)
-    win.BackgroundColor3 = COLORS.bg
-    win.BorderSizePixel = 0
-    win.Active = true
-    win.ClipsDescendants = false
-    win.Parent = screen
-    corner(win, 14)
-
-    local winStroke = stroke(win, COLORS.borderHi, 1.4, 0)
-    neonGradient(winStroke)
-
-    task.spawn(function()
-        local going = true
-        while win.Parent and screen.Parent do
-            local target = going and 2.6 or 1.2
-            going = not going
-            pcall(function()
-                TweenService:Create(
-                    winStroke,
-                    TweenInfo.new(1.2, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut),
-                    { Thickness = target }
-                ):Play()
-            end)
-            task.wait(1.2)
-        end
-    end)
-
-    local header = Instance.new("Frame")
-    header.Size = UDim2.new(1, 0, 0, HEADER_H)
-    header.BackgroundTransparency = 1
-    header.Parent = win
-
-    local title = Instance.new("TextLabel")
-    title.BackgroundTransparency = 1
-    title.Text = "◈  NEON HEADSIT"
-    title.Font = Enum.Font.GothamBold
-    title.TextSize = 15
-    title.TextColor3 = COLORS.text
-    title.TextXAlignment = Enum.TextXAlignment.Left
-    title.Position = UDim2.new(0, 14, 0, 12)
-    title.Size = UDim2.new(1, -80, 0, 20)
-    title.Parent = header
-
-    local titleGrad = Instance.new("UIGradient")
-    titleGrad.Color = ColorSequence.new(COLORS.cyan, COLORS.pink)
-    titleGrad.Parent = title
-
-    local close = Instance.new("TextButton")
-    close.Text = "✕"
-    close.Font = Enum.Font.GothamBold
-    close.TextSize = 16
-    close.TextColor3 = COLORS.sub
-    close.BackgroundTransparency = 1
-    close.Size = UDim2.new(0, 26, 0, 26)
-    close.Position = UDim2.new(1, -34, 0, 10)
-    close.Parent = header
-    close.MouseEnter:Connect(function() close.TextColor3 = COLORS.pink end)
-    close.MouseLeave:Connect(function() close.TextColor3 = COLORS.sub end)
-    close.MouseButton1Click:Connect(function()
-        NeonHeadSit.stop()
-        pcall(function() screen:Destroy() end)
-    end)
-
-    local min = Instance.new("TextButton")
-    min.Text = "—"
-    min.Font = Enum.Font.GothamBold
-    min.TextSize = 16
-    min.TextColor3 = COLORS.sub
-    min.BackgroundTransparency = 1
-    min.Size = UDim2.new(0, 26, 0, 26)
-    min.Position = UDim2.new(1, -62, 0, 10)
-    min.Parent = header
-
-    makeDraggable(win, header)
-
-    local body = Instance.new("Frame")
-    body.Name = "Body"
-    body.BackgroundTransparency = 1
-    body.Size = UDim2.new(1, 0, 1, -HEADER_H)
-    body.Position = UDim2.new(0, 0, 0, HEADER_H)
-    body.Parent = win
-
-    -- Resize grip (bottom-right corner)
-    local grip = Instance.new("TextButton")
-    grip.Name = "ResizeGrip"
-    grip.Text = ""
-    grip.BackgroundColor3 = COLORS.card
-    grip.BorderSizePixel = 0
-    grip.AutoButtonColor = false
-    grip.Size = UDim2.new(0, GRIP, 0, GRIP)
-    grip.Position = UDim2.new(1, -GRIP - 4, 1, -GRIP - 4)
-    grip.Parent = win
-    grip.ZIndex = 10
-    corner(grip, 4)
-    stroke(grip, COLORS.borderHi, 1.1, 0.1)
-
-    for i = 1, 3 do
-        local line = Instance.new("Frame")
-        line.BackgroundColor3 = COLORS.purple
-        line.BorderSizePixel = 0
-        line.Size = UDim2.new(0, 2, 0, 2 + i * 3)
-        line.Position = UDim2.new(0, 4 + (i - 1) * 3, 0, 10 - i * 2)
-        line.Rotation = -45
-        line.Parent = grip
-        local lc = Instance.new("UICorner")
-        lc.CornerRadius = UDim.new(1, 0)
-        lc.Parent = line
+    for _, parent in ipairs({ hui, CoreGui, LP:FindFirstChildOfClass("PlayerGui") }) do
+        local old = parent and parent:FindFirstChild("NeonHeadSit")
+        if old then old:Destroy() end
     end
 
-    grip.MouseEnter:Connect(function()
-        TweenService:Create(grip, TweenInfo.new(0.15), {
-            BackgroundColor3 = COLORS.panel,
-        }):Play()
-    end)
-    grip.MouseLeave:Connect(function()
-        TweenService:Create(grip, TweenInfo.new(0.15), {
-            BackgroundColor3 = COLORS.card,
-        }):Play()
-    end)
+    local screen = new("ScreenGui", hui, {
+        Name = "NeonHeadSit", ResetOnSpawn = false, IgnoreGuiInset = true,
+        ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+    })
+    local win = new("Frame", screen, {
+        Size = UDim2.fromOffset(WIN_W, WIN_H), Position = UDim2.new(0, 40, 0.5, -WIN_H / 2),
+        BackgroundColor3 = C.bg, BorderSizePixel = 0, Active = true, ClipsDescendants = true,
+    })
+    round(win, 14)
+    new("UIStroke", win, { Color = C.card, Thickness = 1 })
 
-    makeResizable(win, grip)
+    ------------------------------------------------------------------ header
+    local header = new("Frame", win, { Size = UDim2.new(1, 0, 0, HEAD_H), BackgroundTransparency = 1 })
+    new("TextLabel", header, {
+        Text = "HeadSit", Font = FONT_BOLD, TextSize = 17, TextColor3 = C.text, BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(18, 0), Size = UDim2.new(1, -100, 1, 0), TextXAlignment = Enum.TextXAlignment.Left,
+    })
+    local function headerBtn(text, x)
+        local b = new("TextButton", header, {
+            Text = text, Font = FONT_MED, TextSize = 16, TextColor3 = C.sub, AutoButtonColor = false,
+            BackgroundColor3 = C.card, BackgroundTransparency = 1,
+            Size = UDim2.fromOffset(28, 28), Position = UDim2.new(1, x, 0.5, -14),
+        })
+        round(b, 14)
+        b.MouseEnter:Connect(function() fade(b, { BackgroundTransparency = 0, TextColor3 = C.text }) end)
+        b.MouseLeave:Connect(function() fade(b, { BackgroundTransparency = 1, TextColor3 = C.sub }) end)
+        return b
+    end
+    local closeBtn = headerBtn("×", -40)
+    local minBtn = headerBtn("–", -72)
+    draggable(win, header)
 
-    local minimized = false
-    local savedSize = win.Size
-    min.MouseButton1Click:Connect(function()
-        minimized = not minimized
-        if minimized then
-            savedSize = win.Size
-            win.Size = UDim2.new(0, 340, 0, HEADER_H)
-            body.Visible = false
-            grip.Visible = false
-            min.Text = "+"
-        else
-            win.Size = savedSize
-            body.Visible = true
-            grip.Visible = true
-            min.Text = "—"
-        end
-    end)
+    ------------------------------------------------------------------ body (scrolls)
+    local body = new("ScrollingFrame", win, {
+        BackgroundTransparency = 1, BorderSizePixel = 0,
+        Position = UDim2.fromOffset(0, HEAD_H), Size = UDim2.new(1, 0, 1, -HEAD_H - 52),
+        CanvasSize = UDim2.new(), AutomaticCanvasSize = Enum.AutomaticSize.Y,
+        ScrollBarThickness = 3, ScrollBarImageColor3 = C.faint,
+    })
+    pad(body, 14, 2, 14, 14)
+    stack(body, 12)
 
-    local function makeInput(y, labelText, placeholder, default)
-        local lbl = Instance.new("TextLabel")
-        lbl.BackgroundTransparency = 1
-        lbl.Text = labelText
-        lbl.Font = Enum.Font.GothamBold
-        lbl.TextSize = 10
-        lbl.TextColor3 = COLORS.sub
-        lbl.TextXAlignment = Enum.TextXAlignment.Left
-        lbl.Position = UDim2.new(0, PAD, 0, y)
-        lbl.Size = UDim2.new(1, -PAD * 2, 0, 14)
-        lbl.Parent = body
+    local order = 0
+    local function card(title)
+        order += 1
+        local c = new("Frame", body, {
+            LayoutOrder = order, BackgroundColor3 = C.card, BorderSizePixel = 0,
+            Size = UDim2.new(1, 0, 0, 0), AutomaticSize = Enum.AutomaticSize.Y,
+        })
+        round(c, 12)
+        pad(c, 14, 12, 14, 14)
+        stack(c, 10)
+        new("TextLabel", c, {
+            LayoutOrder = 0, Text = title, Font = FONT_MED, TextSize = 13, TextColor3 = C.sub,
+            BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 16), TextXAlignment = Enum.TextXAlignment.Left,
+        })
+        return c
+    end
 
-        local box = Instance.new("TextBox")
-        box.BackgroundColor3 = COLORS.input
-        box.BorderSizePixel = 0
-        box.Text = default or ""
-        box.PlaceholderText = placeholder or ""
-        box.PlaceholderColor3 = COLORS.sub
-        box.TextColor3 = COLORS.text
-        box.Font = Enum.Font.Gotham
-        box.TextSize = 12
-        box.TextXAlignment = Enum.TextXAlignment.Left
-        box.ClearTextOnFocus = false
-        box.Position = UDim2.new(0, PAD, 0, y + 16)
-        box.Size = UDim2.new(1, -PAD * 2, 0, 32)
-        box.Parent = body
-        corner(box, 6)
-        local s = stroke(box, COLORS.border, 1.2, 0.15)
-        local pad = Instance.new("UIPadding")
-        pad.PaddingLeft = UDim.new(0, 10)
-        pad.PaddingRight = UDim.new(0, 10)
-        pad.Parent = box
-        box.Focused:Connect(function()
-            s.Color = COLORS.borderHi
-            s.Transparency = 0
-        end)
-        box.FocusLost:Connect(function()
-            s.Color = COLORS.border
-            s.Transparency = 0.15
-        end)
+    local function row(parent, n, h)
+        local r = new("Frame", parent, { LayoutOrder = n, BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, h or 34) })
+        stack(r, 8, true)
+        return r
+    end
+
+    -- soft button; parts = how many buttons share the row
+    local function button(parent, text, parts, onClick, primary)
+        local b = new("TextButton", parent, {
+            Text = text, Font = FONT_MED, TextSize = 14, AutoButtonColor = false, BorderSizePixel = 0,
+            TextColor3 = primary and C.accentD or C.text,
+            BackgroundColor3 = primary and C.accent or C.field,
+            Size = UDim2.new(1 / parts, -8 * (parts - 1) / parts, 1, 0),
+        })
+        round(b, 9)
+        local base = b.BackgroundColor3
+        local hover = primary and C.accent:Lerp(Color3.new(1, 1, 1), 0.12) or C.hover
+        b.MouseEnter:Connect(function() fade(b, { BackgroundColor3 = hover }) end)
+        b.MouseLeave:Connect(function() fade(b, { BackgroundColor3 = base }) end)
+        if onClick then b.MouseButton1Click:Connect(onClick) end
+        return b
+    end
+
+    local function field(parent, placeholder, parts, default, center)
+        local box = new("TextBox", parent, {
+            Text = default or "", PlaceholderText = placeholder, PlaceholderColor3 = C.faint,
+            Font = FONT, TextSize = 14, TextColor3 = C.text, ClearTextOnFocus = false,
+            BackgroundColor3 = C.field, BorderSizePixel = 0,
+            TextXAlignment = center and Enum.TextXAlignment.Center or Enum.TextXAlignment.Left,
+            Size = UDim2.new(1 / parts, -8 * (parts - 1) / parts, 1, 0),
+        })
+        round(box, 9)
+        pad(box, 10, 0)
+        local st = new("UIStroke", box, { Color = C.accent, Transparency = 1, ApplyStrokeMode = Enum.ApplyStrokeMode.Border })
+        box.Focused:Connect(function() fade(st, { Transparency = 0.4 }) end)
+        box.FocusLost:Connect(function() fade(st, { Transparency = 1 }) end)
         return box
     end
 
-    local function makeButton(pos, size, text, color, callback, parent)
-        local btn = Instance.new("TextButton")
-        btn.BackgroundColor3 = COLORS.card
-        btn.BorderSizePixel = 0
-        btn.Text = text
-        btn.Font = Enum.Font.GothamBold
-        btn.TextSize = 12
-        btn.TextColor3 = COLORS.text
-        btn.AutoButtonColor = false
-        btn.Position = pos
-        btn.Size = size
-        btn.Parent = parent or body
-        corner(btn, 7)
-        local s = stroke(btn, color or COLORS.border, 1.2, 0)
-        btn.MouseEnter:Connect(function()
-            TweenService:Create(btn, TweenInfo.new(0.15), {
-                BackgroundColor3 = COLORS.panel,
-            }):Play()
-            s.Thickness = 1.8
-        end)
-        btn.MouseLeave:Connect(function()
-            TweenService:Create(btn, TweenInfo.new(0.15), {
-                BackgroundColor3 = COLORS.card,
-            }):Play()
-            s.Thickness = 1.2
-        end)
-        btn.MouseButton1Click:Connect(callback)
-        return btn
-    end
-
-    local function makeAutoToggle(key, x, label, y)
-        local btn = makeButton(
-            UDim2.new(x, 0, 0, y or 158),
-            UDim2.new(0.333, -14, 0, 26),
-            "", COLORS.cyan, function() end
-        )
-        local function refresh()
-            local on = state.autoStop[key]
-            btn.Text = label .. ": " .. (on and "ON" or "OFF")
-            btn.TextColor3 = on and COLORS.on or COLORS.off
+    -- label on the left, small sliding switch on the right
+    local function switch(parent, n, text, get, set)
+        local r = new("TextButton", parent, {
+            LayoutOrder = n, Text = "", AutoButtonColor = false, BackgroundTransparency = 1,
+            Size = UDim2.new(1, 0, 0, 28),
+        })
+        new("TextLabel", r, {
+            Text = text, Font = FONT, TextSize = 14, TextColor3 = C.text, BackgroundTransparency = 1,
+            Size = UDim2.new(1, -50, 1, 0), TextXAlignment = Enum.TextXAlignment.Left,
+        })
+        local track = new("Frame", r, {
+            AnchorPoint = Vector2.new(1, 0.5), Position = UDim2.new(1, 0, 0.5, 0),
+            Size = UDim2.fromOffset(38, 22), BackgroundColor3 = C.field, BorderSizePixel = 0,
+        })
+        round(track, 11)
+        local knob = new("Frame", track, {
+            AnchorPoint = Vector2.new(0, 0.5), Position = UDim2.new(0, 3, 0.5, 0),
+            Size = UDim2.fromOffset(16, 16), BackgroundColor3 = C.sub, BorderSizePixel = 0,
+        })
+        round(knob, 8)
+        local function refresh(instant)
+            local on = get()
+            local tTrack = { BackgroundColor3 = on and C.accent or C.field }
+            local tKnob = { Position = on and UDim2.new(1, -19, 0.5, 0) or UDim2.new(0, 3, 0.5, 0),
+                BackgroundColor3 = on and C.accentD or C.sub }
+            if instant then
+                for k, v in pairs(tTrack) do track[k] = v end
+                for k, v in pairs(tKnob) do knob[k] = v end
+            else
+                fade(track, tTrack); fade(knob, tKnob)
+            end
         end
-        refresh()
-        btn.MouseButton1Click:Connect(function()
-            state.autoStop[key] = not state.autoStop[key]
-            refresh()
-            NeonHeadSit.setStatus(
-                "Auto-stop " .. key .. " = " .. tostring(state.autoStop[key]),
-                state.autoStop[key] and COLORS.on or COLORS.off
-            )
-        end)
-        return btn
+        r.MouseButton1Click:Connect(function() set(not get()); refresh() end)
+        refresh(true)
+        return refresh
     end
 
-    local targetBox = makeInput(6, "TARGET", "username / nearest / random", "")
-
-    makeButton(
-        UDim2.new(0, PAD, 0, 68),
-        UDim2.new(0.5, -PAD - 7, 0, 34),
-        "▶  SIT (TP)", COLORS.on,
-        function() NeonHeadSit.start(targetBox.Text) end
-    )
-    makeButton(
-        UDim2.new(0.5, 7, 0, 68),
-        UDim2.new(0.5, -PAD - 7, 0, 34),
-        "■  STOP", COLORS.off,
-        function() NeonHeadSit.stop() end
-    )
-
-    makeButton(
-        UDim2.new(0, PAD, 0, 112),
-        UDim2.new(0.5, -PAD - 7, 0, 34),
-        "NEAREST", COLORS.cyan,
-        function() NeonHeadSit.start("nearest") end
-    )
-    makeButton(
-        UDim2.new(0.5, 7, 0, 112),
-        UDim2.new(0.5, -PAD - 7, 0, 34),
-        "RANDOM", COLORS.purple,
-        function() NeonHeadSit.start("random") end
-    )
-
-    local autoLbl = Instance.new("TextLabel")
-    autoLbl.BackgroundTransparency = 1
-    autoLbl.Text = "AUTO-STOP WHEN I..."
-    autoLbl.Font = Enum.Font.GothamBold
-    autoLbl.TextSize = 10
-    autoLbl.TextColor3 = COLORS.sub
-    autoLbl.TextXAlignment = Enum.TextXAlignment.Left
-    autoLbl.Position = UDim2.new(0, PAD, 0, 156)
-    autoLbl.Size = UDim2.new(1, -PAD * 2, 0, 14)
-    autoLbl.Parent = body
-
-    makeAutoToggle("jump", 0.000, "JUMP", 172)
-    makeAutoToggle("move", 0.333, "MOVE", 172)
-    makeAutoToggle("fall", 0.666, "FALL", 172)
-
-    local tpBtn = makeButton(
-        UDim2.new(0, PAD, 0, 206),
-        UDim2.new(1, -PAD * 2, 0, 26),
-        "", COLORS.cyan, function() end
-    )
-    local function refreshTp()
-        local on = state.teleport
-        tpBtn.Text = "TELEPORT TO TARGET: " .. (on and "ON" or "OFF")
-        tpBtn.TextColor3 = on and COLORS.on or COLORS.off
+    ------------------------------------------------------------------ Target
+    local targetCard = card("Target")
+    local targetBox   -- the search box, created in the Players section below
+    local r2 = row(targetCard, 2, 38)
+    button(r2, "Sit", 2, function()
+        local q = targetBox.Text:gsub("^%s+", ""):gsub("%s+$", "")
+        if q ~= "" then
+            NeonHeadSit.start(q)
+        elseif state.target and state.target.Parent then
+            NeonHeadSit.start(state.target.Name)
+        else
+            NeonHeadSit.setStatus("Search a name or click a player")
+        end
+    end, true)
+    button(r2, "Stop", 2, function() NeonHeadSit.stop() end)
+    local r3 = row(targetCard, 3, 30)
+    for _, b in ipairs({
+        { "Prev", function() NeonHeadSit.cycle(-1) end },
+        { "Next", function() NeonHeadSit.cycle(1) end },
+        { "Nearest", function() NeonHeadSit.start("nearest") end },
+        { "Random", function() NeonHeadSit.start("random") end },
+    }) do
+        local btn = button(r3, b[1], 4, b[2])
+        btn.TextSize = 13
+        btn.TextColor3 = C.sub
     end
-    refreshTp()
-    tpBtn.MouseButton1Click:Connect(function()
-        state.teleport = not state.teleport
-        refreshTp()
-        NeonHeadSit.setStatus(
-            "Teleport = " .. tostring(state.teleport),
-            state.teleport and COLORS.on or COLORS.off
-        )
+
+    ------------------------------------------------------------------ Options
+    local opts = card("Options")
+    switch(opts, 1, "Teleport to target", function() return state.teleport end,
+        function(v) state.teleport = v end)
+    switch(opts, 2, "Spectate target", function() return state.spectating == true end, function(v)
+        if v and state.active then NeonHeadSit.spectate(true) else NeonHeadSit.spectate(false) end
+        state.spectating = v
+    end)
+    switch(opts, 3, "Stop when I jump", function() return state.autoStop.jump end,
+        function(v) state.autoStop.jump = v end)
+    switch(opts, 4, "Stop when I move", function() return state.autoStop.move end,
+        function(v) state.autoStop.move = v end)
+    switch(opts, 5, "Stop when I fall", function() return state.autoStop.fall end,
+        function(v) state.autoStop.fall = v end)
+
+    ------------------------------------------------------------------ Offset
+    local offCard = card("Offset")
+    local cur = state.offset.Position
+    local xyz = row(offCard, 1, 34)
+    local offX = field(xyz, "X", 3, tostring(cur.X), true)
+    local offY = field(xyz, "Y", 3, tostring(cur.Y), true)
+    local offZ = field(xyz, "Z", 3, tostring(cur.Z), true)
+    local function applyOffset()
+        local x, y, z = tonumber(offX.Text) or 0, tonumber(offY.Text) or 0, tonumber(offZ.Text) or 0
+        state.offset = CFrame.new(x, y, z)
+        if state.active and state.teleport then NeonHeadSit.reapply() end
+        NeonHeadSit.setStatus(string.format("Offset set to %g, %g, %g", x, y, z))
+    end
+    for _, b in ipairs({ offX, offY, offZ }) do
+        b.FocusLost:Connect(function(enter) if enter then applyOffset() end end)
+    end
+    local offBtns = row(offCard, 2, 32)
+    button(offBtns, "Apply", 2, applyOffset)
+    button(offBtns, "Reset", 2, function()
+        state.offset = DEFAULT_OFFSET
+        local p = DEFAULT_OFFSET.Position
+        offX.Text, offY.Text, offZ.Text = tostring(p.X), tostring(p.Y), tostring(p.Z)
+        if state.active and state.teleport then NeonHeadSit.reapply() end
+        NeonHeadSit.setStatus("Offset back to default")
     end)
 
-    local offLbl = Instance.new("TextLabel")
-    offLbl.BackgroundTransparency = 1
-    offLbl.Text = "OFFSET  (X, Y, Z)"
-    offLbl.Font = Enum.Font.GothamBold
-    offLbl.TextSize = 10
-    offLbl.TextColor3 = COLORS.sub
-    offLbl.TextXAlignment = Enum.TextXAlignment.Left
-    offLbl.Position = UDim2.new(0, PAD, 0, 242)
-    offLbl.Size = UDim2.new(1, -PAD * 2, 0, 14)
-    offLbl.Parent = body
+    ------------------------------------------------------------------ Players
+    local playersCard = card("Players")
+    targetBox = field(row(playersCard, 1, 34), "Search players (or nearest / random)", 1)
+    local list = new("ScrollingFrame", playersCard, {
+        LayoutOrder = 2, BackgroundTransparency = 1, BorderSizePixel = 0,
+        Size = UDim2.new(1, 0, 0, 220), CanvasSize = UDim2.new(),
+        AutomaticCanvasSize = Enum.AutomaticSize.Y, ScrollBarThickness = 3, ScrollBarImageColor3 = C.faint,
+    })
+    stack(list, 4)
+    local emptyLbl = new("TextLabel", list, {
+        LayoutOrder = 0, Text = "", Font = FONT, TextSize = 13, TextColor3 = C.faint,
+        BackgroundTransparency = 1, Size = UDim2.new(1, 0, 0, 40), Visible = false,
+    })
 
-    local function styleOffsetBox(box, x, default)
-        box.BackgroundColor3 = COLORS.input
-        box.BorderSizePixel = 0
-        box.Text = default
-        box.TextColor3 = COLORS.text
-        box.Font = Enum.Font.Gotham
-        box.TextSize = 12
-        box.ClearTextOnFocus = false
-        box.Position = UDim2.new(x, 0, 0, 260)
-        box.Size = UDim2.new(0.333, -7, 0, 30)
-        box.Parent = body
-        corner(box, 6)
-        stroke(box, COLORS.border, 1.1, 0.2)
+    local rows = {}
+    local function makeRow(p)
+        local r = new("TextButton", list, {
+            Text = "", AutoButtonColor = false, BorderSizePixel = 0,
+            BackgroundColor3 = C.card, Size = UDim2.new(1, -4, 0, 40),
+        })
+        round(r, 9)
+        local avatar = new("ImageLabel", r, {
+            Image = "rbxthumb://type=AvatarHeadShot&id=" .. p.UserId .. "&w=48&h=48",
+            BackgroundColor3 = C.field, BorderSizePixel = 0,
+            Position = UDim2.fromOffset(6, 6), Size = UDim2.fromOffset(28, 28),
+        })
+        round(avatar, 14)
+        local display = new("TextLabel", r, {
+            Text = p.DisplayName, Font = FONT_MED, TextSize = 14, TextColor3 = C.text,
+            BackgroundTransparency = 1, Position = UDim2.fromOffset(44, 4), Size = UDim2.new(1, -100, 0, 18),
+            TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+        })
+        new("TextLabel", r, {
+            Text = "@" .. p.Name, Font = FONT, TextSize = 12, TextColor3 = C.faint,
+            BackgroundTransparency = 1, Position = UDim2.fromOffset(44, 20), Size = UDim2.new(1, -100, 0, 15),
+            TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+        })
+        local dist = new("TextLabel", r, {
+            Text = "", Font = FONT, TextSize = 12, TextColor3 = C.sub, BackgroundTransparency = 1,
+            Position = UDim2.new(1, -56, 0, 0), Size = UDim2.fromOffset(46, 40),
+            TextXAlignment = Enum.TextXAlignment.Right,
+        })
+        r.MouseEnter:Connect(function() if state.target ~= p then fade(r, { BackgroundColor3 = C.hover }) end end)
+        r.MouseLeave:Connect(function() if state.target ~= p then fade(r, { BackgroundColor3 = C.card }) end end)
+        r.MouseButton1Click:Connect(function()
+            NeonHeadSit.start(p.Name)
+        end)
+        return { row = r, display = display, dist = dist }
     end
 
-    local offX = Instance.new("TextBox"); styleOffsetBox(offX, 0.000, "0")
-    offX.Position = UDim2.new(0, PAD, 0, 260); offX.Size = UDim2.new(0.333, -7, 0, 30)
-    local offY = Instance.new("TextBox"); styleOffsetBox(offY, 0.333, "2.5")
-    local offZ = Instance.new("TextBox"); styleOffsetBox(offZ, 0.666, "0")
-
-    makeButton(
-        UDim2.new(0, PAD, 0, 296),
-        UDim2.new(1, -PAD * 2, 0, 34),
-        "APPLY OFFSET", COLORS.cyan,
-        function()
-            local x = tonumber(offX.Text) or 0
-            local y = tonumber(offY.Text) or 2.5
-            local z = tonumber(offZ.Text) or 0
-            NeonHeadSit.setOffset(x, y, z)
-            NeonHeadSit.setStatus(string.format("Offset set to (%.1f, %.1f, %.1f)", x, y, z),
-                Color3.fromRGB(0, 255, 180))
+    local function refreshList()
+        local q = targetBox.Text:lower():gsub("^%s+", ""):gsub("%s+$", "")
+        if q == "nearest" or q == "random" then q = "" end
+        local function score(p)
+            if q == "" then return 3 end
+            local n, d = p.Name:lower(), p.DisplayName:lower()
+            if n == q or d == q then return 0 end
+            if n:sub(1, #q) == q or d:sub(1, #q) == q then return 1 end
+            if n:find(q, 1, true) or d:find(q, 1, true) then return 2 end
         end
-    )
 
-    makeButton(
-        UDim2.new(0, PAD, 0, 334),
-        UDim2.new(1, -PAD * 2, 0, 34),
-        "⟳  RE-APPLY (RE-TP)", COLORS.purple,
-        function() NeonHeadSit.reapply() end
-    )
-
-    ----------------------------------------------------------------------------
-    -- LIVE PLAYER PICKER
-    ----------------------------------------------------------------------------
-
-    local pickerLbl = Instance.new("TextLabel")
-    pickerLbl.BackgroundTransparency = 1
-    pickerLbl.Text = "PICK A PLAYER  (click name to target)"
-    pickerLbl.Font = Enum.Font.GothamBold
-    pickerLbl.TextSize = 10
-    pickerLbl.TextColor3 = COLORS.sub
-    pickerLbl.TextXAlignment = Enum.TextXAlignment.Left
-    pickerLbl.Position = UDim2.new(0, PAD, 0, 376)
-    pickerLbl.Size = UDim2.new(1, -PAD * 2, 0, 14)
-    pickerLbl.Parent = body
-
-    -- List fills the space above the bottom-anchored status card, so it
-    -- grows/shrinks when you drag the resize grip.
-    local LIST_TOP = 394
-    local listFrame = Instance.new("ScrollingFrame")
-    listFrame.BackgroundColor3 = COLORS.input
-    listFrame.BorderSizePixel = 0
-    listFrame.Position = UDim2.new(0, PAD, 0, LIST_TOP)
-    listFrame.Size = UDim2.new(1, -PAD * 2, 1, -(LIST_TOP + BOTTOM_RESERVE))
-    listFrame.CanvasSize = UDim2.new(0, 0, 0, 0)
-    listFrame.AutomaticCanvasSize = Enum.AutomaticSize.Y
-    listFrame.ScrollBarThickness = 5
-    listFrame.ScrollBarImageColor3 = COLORS.purple
-    listFrame.Parent = body
-    corner(listFrame, 7)
-    stroke(listFrame, COLORS.border, 1.1, 0.2)
-
-    local listPad = Instance.new("UIPadding")
-    listPad.PaddingTop = UDim.new(0, 4)
-    listPad.PaddingBottom = UDim.new(0, 4)
-    listPad.PaddingLeft = UDim.new(0, 4)
-    listPad.PaddingRight = UDim.new(0, 4)
-    listPad.Parent = listFrame
-
-    local listLayout = Instance.new("UIListLayout")
-    listLayout.SortOrder = Enum.SortOrder.LayoutOrder
-    listLayout.Padding = UDim.new(0, 3)
-    listLayout.Parent = listFrame
-
-    local thumbCache = {}
-
-    local function makeRow(player, order)
-        local row = Instance.new("TextButton")
-        row.Name = "Row_" .. player.Name
-        row.BackgroundColor3 = (order % 2 == 0) and COLORS.rowAlt or COLORS.card
-        row.BorderSizePixel = 0
-        row.Text = ""
-        row.AutoButtonColor = false
-        row.Size = UDim2.new(1, -6, 0, 30)
-        row.LayoutOrder = order
-        row.Parent = listFrame
-        corner(row, 5)
-
-        local nameLbl = Instance.new("TextLabel")
-        nameLbl.Name = "Name"
-        nameLbl.BackgroundTransparency = 1
-        nameLbl.Text = player.DisplayName .. "  (@" .. player.Name .. ")"
-        nameLbl.Font = Enum.Font.GothamMedium
-        nameLbl.TextSize = 11
-        nameLbl.TextColor3 = COLORS.text
-        nameLbl.TextXAlignment = Enum.TextXAlignment.Left
-        nameLbl.TextTruncate = Enum.TextTruncate.AtEnd
-        nameLbl.Position = UDim2.new(0, 40, 0, 0)
-        nameLbl.Size = UDim2.new(1, -112, 1, 0)
-        nameLbl.Parent = row
-
-        -- Profile picture (headshot)
-        local avatar = Instance.new("ImageLabel")
-        avatar.Name = "Avatar"
-        avatar.BackgroundColor3 = COLORS.input
-        avatar.BorderSizePixel = 0
-        avatar.Size = UDim2.new(0, 26, 0, 26)
-        avatar.Position = UDim2.new(0, 6, 0.5, -13)
-        avatar.Image = ""
-        avatar.ScaleType = Enum.ScaleType.Crop
-        avatar.Parent = row
-        local ac = Instance.new("UICorner")
-        ac.CornerRadius = UDim.new(1, 0)
-        ac.Parent = avatar
-        stroke(avatar, COLORS.purple, 1, 0.2)
-
-        task.spawn(function()
-            local img = thumbCache[player.UserId]
-            if not img then
-                local ok, res = pcall(function()
-                    return Players:GetUserThumbnailAsync(
-                        player.UserId,
-                        Enum.ThumbnailType.HeadShot,
-                        Enum.ThumbnailSize.Size48x48
-                    )
-                end)
-                if ok and res then
-                    img = res
-                    thumbCache[player.UserId] = res
-                end
-            end
-            if img and avatar.Parent then
-                avatar.Image = img
-            end
-        end)
-
-        local distLbl = Instance.new("TextLabel")
-        distLbl.Name = "Dist"
-        distLbl.BackgroundTransparency = 1
-        distLbl.Text = "—"
-        distLbl.Font = Enum.Font.GothamBold
-        distLbl.TextSize = 10
-        distLbl.TextColor3 = COLORS.sub
-        distLbl.TextXAlignment = Enum.TextXAlignment.Right
-        distLbl.Position = UDim2.new(1, -76, 0, 0)
-        distLbl.Size = UDim2.new(0, 68, 1, 0)
-        distLbl.Parent = row
-
-        row.MouseEnter:Connect(function()
-            if state.target ~= player then
-                TweenService:Create(row, TweenInfo.new(0.12), {
-                    BackgroundColor3 = COLORS.panel,
-                }):Play()
-            end
-        end)
-        row.MouseLeave:Connect(function()
-            if state.target ~= player then
-                row.BackgroundColor3 = (order % 2 == 0) and COLORS.rowAlt or COLORS.card
-            end
-        end)
-        row.MouseButton1Click:Connect(function()
-            targetBox.Text = player.Name
-            NeonHeadSit.setStatus("Targeting " .. player.Name .. "…",
-                Color3.fromRGB(0, 255, 240))
-            NeonHeadSit.start(player.Name)
-        end)
-
-        return row
-    end
-
-    local rowMap = {}
-
-    local function refreshPlayerList()
-        local players = {}
+        local shown, scores = {}, {}
         for _, p in ipairs(Players:GetPlayers()) do
             if p ~= LP then
-                players[#players+1] = p
+                local sc = score(p)
+                if sc then shown[#shown + 1] = p; scores[p] = sc end
             end
         end
-        table.sort(players, function(a, b)
+        table.sort(shown, function(a, b)
+            if scores[a] ~= scores[b] then return scores[a] < scores[b] end
             return a.Name:lower() < b.Name:lower()
         end)
 
-        for name, row in pairs(rowMap) do
-            if not row.Parent then
-                rowMap[name] = nil
-            else
-                local stillHere = false
-                for _, p in ipairs(players) do
-                    if p.Name == name then stillHere = true break end
-                end
-                if not stillHere then
-                    pcall(function() row:Destroy() end)
-                    rowMap[name] = nil
-                end
-            end
-        end
-
-        for i, p in ipairs(players) do
-            local row = rowMap[p.Name]
-            if not row or not row.Parent then
-                row = makeRow(p, i)
-                rowMap[p.Name] = row
-            end
-            row.LayoutOrder = i
-
-            local myRoot = getRoot(LP.Character)
+        local keep, myRoot = {}, getRoot(LP.Character)
+        for i, p in ipairs(shown) do
+            keep[p] = true
+            local r = rows[p] or makeRow(p)
+            rows[p] = r
+            r.row.LayoutOrder = i
             local theirRoot = getRoot(p.Character)
-            local distLbl = row:FindFirstChild("Dist")
-            if distLbl then
-                if myRoot and theirRoot then
-                    distLbl.Text = string.format("%.0f", (myRoot.Position - theirRoot.Position).Magnitude)
-                else
-                    distLbl.Text = "—"
-                end
-            end
-
-            if state.active and state.target == p then
-                row.BackgroundColor3 = Color3.fromRGB(0, 60, 45)
-                local s = row:FindFirstChildOfClass("UIStroke")
-                if not s then
-                    s = stroke(row, COLORS.on, 1.2, 0)
-                else
-                    s.Color = COLORS.on
-                end
-                local nm = row:FindFirstChild("Name")
-                if nm then nm.TextColor3 = COLORS.on end
-            else
-                row.BackgroundColor3 = (i % 2 == 0) and COLORS.rowAlt or COLORS.card
-                local s = row:FindFirstChildOfClass("UIStroke")
-                if s then s:Destroy() end
-                local nm = row:FindFirstChild("Name")
-                if nm then nm.TextColor3 = COLORS.text end
-            end
+            r.dist.Text = (myRoot and theirRoot)
+                and string.format("%.0f", (myRoot.Position - theirRoot.Position).Magnitude) or ""
+            local current = state.active and state.target == p
+            if current then r.row.BackgroundColor3 = C.hover end
+            r.display.TextColor3 = current and C.accent or C.text
         end
+        for p, r in pairs(rows) do
+            if not keep[p] then r.row:Destroy(); rows[p] = nil end
+        end
+        emptyLbl.Visible = #shown == 0
+        emptyLbl.Text = q ~= "" and ('No one called "' .. q .. '"') or "Nobody else is here"
+    end
 
-        if #players == 0 then
-            if not listFrame:FindFirstChild("EmptyLbl") then
-                local empty = Instance.new("TextLabel")
-                empty.Name = "EmptyLbl"
-                empty.BackgroundTransparency = 1
-                empty.Text = "No other players in server."
-                empty.Font = Enum.Font.Gotham
-                empty.TextSize = 11
-                empty.TextColor3 = COLORS.sub
-                empty.Size = UDim2.new(1, 0, 0, 30)
-                empty.LayoutOrder = 0
-                empty.Parent = listFrame
-            end
+    refreshList()
+    targetBox:GetPropertyChangedSignal("Text"):Connect(function()
+        refreshList()
+        list.CanvasPosition = Vector2.new()
+    end)
+    Players.PlayerAdded:Connect(function() task.wait(0.1); pcall(refreshList) end)
+    Players.PlayerRemoving:Connect(function() task.defer(function() pcall(refreshList) end) end)
+
+    ------------------------------------------------------------------ Theme
+    local themeCard = card("Theme")
+    local themeRow = row(themeCard, 1, 30)
+    for _, t in ipairs(THEMES) do
+        local b = button(themeRow, t.name, #THEMES, function()
+            if C.name == t.name then return end
+            local pos = win.Position
+            useTheme(t.name)
+            NeonHeadSit.open()
+            NeonHeadSit._screen:FindFirstChildWhichIsA("Frame").Position = pos   -- keep the window where it was
+        end)
+        b.TextSize = 11
+        -- little swatch of the theme's accent under its name
+        local sw = new("Frame", b, {
+            AnchorPoint = Vector2.new(0.5, 1), Position = UDim2.new(0.5, 0, 1, -3),
+            Size = UDim2.fromOffset(14, 3), BackgroundColor3 = t.accent, BorderSizePixel = 0,
+        })
+        round(sw, 2)
+        if C.name == t.name then
+            b.BackgroundColor3 = C.hover
+            b.TextColor3 = C.accent
         else
-            local e = listFrame:FindFirstChild("EmptyLbl")
-            if e then e:Destroy() end
+            b.TextColor3 = C.sub
         end
     end
 
-    refreshPlayerList()
+    ------------------------------------------------------------------ footer
+    local footer = new("Frame", win, {
+        BackgroundColor3 = C.card, BorderSizePixel = 0,
+        Position = UDim2.new(0, 0, 1, -52), Size = UDim2.new(1, 0, 0, 52),
+    })
+    local dot = new("Frame", footer, {
+        BackgroundColor3 = C.faint, BorderSizePixel = 0,
+        Position = UDim2.fromOffset(18, 13), Size = UDim2.fromOffset(8, 8),
+    })
+    round(dot, 4)
+    local status = new("TextLabel", footer, {
+        Text = "Ready", Font = FONT_MED, TextSize = 13, TextColor3 = C.text, BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(34, 7), Size = UDim2.new(1, -50, 0, 20),
+        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+    })
+    new("TextLabel", footer, {
+        Text = (sethiddenproperty and "Replicated" or "Local") .. " mode  ·  "
+            .. GUI_KEY.Name .. " to hide  ·  " .. STOP_KEY.Name .. " to stop",
+        Font = FONT, TextSize = 11, TextColor3 = C.faint, BackgroundTransparency = 1,
+        Position = UDim2.fromOffset(18, 28), Size = UDim2.new(1, -36, 0, 16),
+        TextXAlignment = Enum.TextXAlignment.Left, TextTruncate = Enum.TextTruncate.AtEnd,
+    })
 
-    task.spawn(function()
-        while listFrame.Parent and screen.Parent do
-            pcall(refreshPlayerList)
-            task.wait(2)
-        end
-    end)
-
-    Players.PlayerAdded:Connect(function()
-        task.wait(0.1)
-        pcall(refreshPlayerList)
-    end)
-    Players.PlayerRemoving:Connect(function()
-        task.wait(0.05)
-        pcall(refreshPlayerList)
-    end)
-
-    ----------------------------------------------------------------------------
-    -- Status card anchored to bottom so it stays pinned on resize
-    ----------------------------------------------------------------------------
-
-    local statusCard = Instance.new("Frame")
-    statusCard.BackgroundColor3 = COLORS.input
-    statusCard.BorderSizePixel = 0
-    statusCard.Position = UDim2.new(0, PAD, 1, -BOTTOM_RESERVE)
-    statusCard.Size = UDim2.new(1, -PAD * 2, 0, 42)
-    statusCard.Parent = body
-    corner(statusCard, 7)
-    stroke(statusCard, COLORS.border, 1.1, 0.2)
-
-    local status = Instance.new("TextLabel")
-    status.BackgroundTransparency = 1
-    status.Text = "Ready."
-    status.Font = Enum.Font.GothamMedium
-    status.TextSize = 11
-    status.TextColor3 = COLORS.sub
-    status.TextXAlignment = Enum.TextXAlignment.Left
-    status.TextTruncate = Enum.TextTruncate.AtEnd
-    status.Position = UDim2.new(0, 12, 0, 0)
-    status.Size = UDim2.new(1, -24, 1, 0)
-    status.Parent = statusCard
-
-    NeonHeadSit._guiStatus = function(msg, color)
-        if status and status.Parent then
-            status.Text = msg
-            status.TextColor3 = color or COLORS.sub
-        end
+    NeonHeadSit._guiStatus = function(msg)
+        if status.Parent then status.Text = msg end
     end
 
+    ------------------------------------------------------------------ minimize / close
+    local minimized = false
+    minBtn.MouseButton1Click:Connect(function()
+        minimized = not minimized
+        body.Visible, footer.Visible = not minimized, not minimized
+        fade(win, { Size = UDim2.fromOffset(WIN_W, minimized and HEAD_H or WIN_H) })
+        minBtn.Text = minimized and "+" or "–"
+    end)
+    closeBtn.MouseButton1Click:Connect(function()
+        NeonHeadSit.stop()
+        NeonHeadSit.spectate(false)
+        screen:Destroy()
+    end)
+
+    ------------------------------------------------------------------ live updates
     task.spawn(function()
-        while status.Parent and screen.Parent do
-            task.wait(0.25)
+        while screen.Parent do
+            pcall(refreshList)
             if state.active and state.target then
                 local root = getRoot(LP.Character)
                 local head = getHead(state.target.Character)
                 if root and head then
-                    local d = (root.Position - head.Position).Magnitude
-                    status.Text = string.format("◉ SITTING ON %s   %.1f studs",
-                        state.target.Name, d)
-                    status.TextColor3 = Color3.fromRGB(0, 255, 180)
+                    status.Text = string.format("Sitting on %s", state.target.DisplayName)
+                    fade(dot, { BackgroundColor3 = C.accent })
                 else
-                    status.Text = "◉ target lost…"
-                    status.TextColor3 = COLORS.off
+                    status.Text = "Waiting for " .. state.target.DisplayName .. " to respawn"
+                    fade(dot, { BackgroundColor3 = C.sub })
                 end
+            else
+                fade(dot, { BackgroundColor3 = C.faint })
             end
+            task.wait(0.5)
         end
     end)
-
-    local info = Instance.new("TextLabel")
-    info.BackgroundTransparency = 1
-    info.Text = sethiddenproperty and "mode: PHYSICS REP (replicates)"
-                                    or "mode: ALIGN (client-only)"
-    info.Font = Enum.Font.Gotham
-    info.TextSize = 10
-    info.TextColor3 = COLORS.sub
-    info.TextXAlignment = Enum.TextXAlignment.Center
-    info.Position = UDim2.new(0, 0, 1, -16)
-    info.Size = UDim2.new(1, 0, 0, 14)
-    info.Parent = body
 
     screen.AncestryChanged:Connect(function()
-        if not screen.Parent then
-            NeonHeadSit._guiStatus = nil
-        end
+        if not screen.Parent then NeonHeadSit._guiStatus = nil end
     end)
 
+    NeonHeadSit._screen = screen
     return screen
 end
 
 --------------------------------------------------------------------------------
--- Hooks
+-- Keys, chat commands, respawn
 --------------------------------------------------------------------------------
 
-if not NeonHeadSit._chatHooked then
-    NeonHeadSit._chatHooked = true
+if not NeonHeadSit._hooked then
+    NeonHeadSit._hooked = true
+
+    UserInputService.InputBegan:Connect(function(input)
+        if UserInputService:GetFocusedTextBox() then return end
+        if input.KeyCode == GUI_KEY then
+            local s = NeonHeadSit._screen
+            if s and s.Parent then s.Enabled = not s.Enabled else NeonHeadSit.open() end
+        elseif input.KeyCode == STOP_KEY and state.active then
+            NeonHeadSit.stop()
+        end
+    end)
+
     LP.Chatted:Connect(function(msg)
         local cmd, rest = msg:match("^;?(%S+)%s*(.*)$")
         if not cmd then return end
         cmd = cmd:lower()
         if cmd == "headsit" or cmd == "hs" then
             NeonHeadSit.start(rest)
-        elseif cmd == "unheadsit" or cmd == "uhs" or cmd == "untarget" then
+        elseif cmd == "unheadsit" or cmd == "uhs" then
             NeonHeadSit.stop()
         elseif cmd == "reapply" or cmd == "rehs" then
             NeonHeadSit.reapply()
-        end
-    end)
-end
-
-if not NeonHeadSit._deathHooked then
-    NeonHeadSit._deathHooked = true
-    LP.CharacterAdded:Connect(function()
-        if state.active and not state.respawning then
-            state.respawning = true
-            NeonHeadSit.stop()
-            task.wait(0.5)
-            state.respawning = false
         end
     end)
 end
@@ -1292,14 +1049,12 @@ end
 -- Public API
 --------------------------------------------------------------------------------
 
-_G.NeonHeadSit      = NeonHeadSit
-_G.headsit          = function(q) return NeonHeadSit.start(q) end
-_G.unheadsit        = NeonHeadSit.stop
-_G.reapplyheadsit   = NeonHeadSit.reapply
-_G.setHeadSitOffset = NeonHeadSit.setOffset
+_G.NeonHeadSit        = NeonHeadSit
+_G.headsit            = function(q) return NeonHeadSit.start(q) end
+_G.unheadsit          = NeonHeadSit.stop
+_G.reapplyheadsit     = NeonHeadSit.reapply
+_G.setHeadSitOffset   = NeonHeadSit.setOffset
 _G.setHeadSitTeleport = NeonHeadSit.setTeleport
 
 NeonHeadSit.open()
-
-print("[NeonHeadSit] Loaded — GUI opened. Executor path: "
-      .. (sethiddenproperty and "physics-rep" or "align-fallback"))
+print("[HeadSit] loaded (" .. (sethiddenproperty and "replicated" or "local") .. " mode)")
